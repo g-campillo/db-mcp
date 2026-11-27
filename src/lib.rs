@@ -5,6 +5,7 @@
 //! with the CLI) is a thin entry point on top of it.
 
 pub mod audit;
+pub mod cli;
 pub mod config;
 pub mod drivers;
 pub mod dsn;
@@ -13,3 +14,6 @@ pub mod js;
 pub mod keychain;
 pub mod paths;
 pub mod permissions;
+
+/// The db-mcp version, from Cargo.toml.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
