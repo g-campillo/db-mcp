@@ -13,8 +13,10 @@
 //! shortest) and a `money` with two fraction digits printed as the C and
 //! en_US monetary locales print it: `$1,234.56`, `-$1,234.56`.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
+use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
@@ -435,9 +437,123 @@ fn json_cell(parsed: Value, place: Place) -> Cell {
 
 /// JSON.parse, through [`from_parsed_json`].
 fn parse_json(text: &[u8]) -> Result<Value> {
-    let parsed: Value =
-        serde_json::from_slice(text).map_err(|err| anyhow!("an invalid json value: {err}"))?;
+    let parsed: Value = serde_json::from_slice(&serde_json_readable(text))
+        .map_err(|err| anyhow!("an invalid json value: {err}"))?;
     Ok(from_parsed_json(parsed))
+}
+
+/// `text` with the two things JSON.parse accepts and serde_json rejects
+/// rewritten. A number beyond the double range, which JSON.parse reads as
+/// +-Infinity and JSON.stringify writes as null, becomes `null`. A lone
+/// UTF-16 surrogate escape, which JSON.parse keeps in its string, becomes
+/// `\ufffd`: a Rust string cannot hold one. Only json can carry one:
+/// jsonb rejects an unpaired surrogate.
+fn serde_json_readable(text: &[u8]) -> Cow<'_, [u8]> {
+    let mut patches = Vec::new();
+    let mut i = 0;
+    while i < text.len() {
+        match text[i] {
+            b'"' => i = scan_string(text, i + 1, &mut patches),
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += text[i..]
+                    .iter()
+                    .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
+                    .count();
+                if is_infinite_json_number(&text[start..i]) {
+                    patches.push((start..i, &b"null"[..]));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if patches.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0;
+    for (range, replacement) in patches {
+        out.extend_from_slice(&text[copied..range.start]);
+        out.extend_from_slice(replacement);
+        copied = range.end;
+    }
+    out.extend_from_slice(&text[copied..]);
+    Cow::Owned(out)
+}
+
+/// Scans a JSON string from `i`, just past its opening quote, patching each
+/// lone surrogate escape to `\ufffd`; returns the index past its closing quote.
+fn scan_string(
+    text: &[u8],
+    mut i: usize,
+    patches: &mut Vec<(Range<usize>, &'static [u8])>,
+) -> usize {
+    while i < text.len() {
+        match text[i] {
+            b'"' => return i + 1,
+            b'\\' => match hex_escape(text, i) {
+                Some(0xD800..=0xDBFF)
+                    if matches!(hex_escape(text, i + 6), Some(0xDC00..=0xDFFF)) =>
+                {
+                    i += 12;
+                }
+                Some(0xD800..=0xDFFF) => {
+                    patches.push((i..i + 6, &br"\ufffd"[..]));
+                    i += 6;
+                }
+                Some(_) => i += 6,
+                None => i += 2,
+            },
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// The UTF-16 code unit of the `\uXXXX` escape at `i`, if there is one.
+fn hex_escape(text: &[u8], i: usize) -> Option<u16> {
+    let hex = text.get(i..i + 6)?.strip_prefix(br"\u")?;
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+}
+
+/// A JSON number (RFC 8259: `-? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)?`)
+/// that rounds to +-Infinity as a double.
+fn is_infinite_json_number(token: &[u8]) -> bool {
+    fn digits(s: &[u8]) -> usize {
+        s.iter().take_while(|b| b.is_ascii_digit()).count()
+    }
+    let mut rest = token.strip_prefix(b"-").unwrap_or(token);
+    let int = digits(rest);
+    if int == 0 || (int > 1 && rest[0] == b'0') {
+        return false;
+    }
+    rest = &rest[int..];
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let n = digits(fraction);
+        if n == 0 {
+            return false;
+        }
+        rest = &fraction[n..];
+    }
+    if let Some(exponent) = rest.strip_prefix(b"e").or_else(|| rest.strip_prefix(b"E")) {
+        let exponent = exponent
+            .strip_prefix(b"+")
+            .or_else(|| exponent.strip_prefix(b"-"))
+            .unwrap_or(exponent);
+        let n = digits(exponent);
+        if n == 0 {
+            return false;
+        }
+        rest = &exponent[n..];
+    }
+    rest.is_empty()
+        && std::str::from_utf8(token)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .is_some_and(f64::is_infinite)
 }
 
 /// Postgres's epoch for dates and timestamps.
@@ -1165,6 +1281,75 @@ mod tests {
         assert_eq!(
             dec(&Type::JSONB_ARRAY, &docs),
             Cell::List(vec![Cell::Json(json!("abc"))])
+        );
+    }
+
+    #[test]
+    fn a_json_number_beyond_the_double_range_is_null() {
+        // JSON.parse reads these as +-Infinity, which JSON.stringify writes
+        // as null; serde_json rejects them. Each golden is
+        // JSON.stringify(JSON.parse(text)).
+        assert_json(&dec(&Type::JSON, b"1e400"), Value::Null);
+        assert_json(&dec(&Type::JSON, b"-1e999"), Value::Null);
+        assert_json(
+            &dec(&Type::JSON, br#"{"a":[1,1e400]}"#),
+            json!({"a": [1, null]}),
+        );
+        assert_json(
+            &dec(&Type::JSON, br#"["\"1e400",1e400,"\\",-2E+400]"#),
+            json!(["\"1e400", null, "\\", null]),
+        );
+        assert_json(
+            &dec(&Type::JSON, br#"{"1e400":1E400}"#),
+            json!({"1e400": null}),
+        );
+        // jsonb keeps numbers as numeric, so it prints 1e400 in full.
+        let huge = format!("\x01[1{}]", "0".repeat(400));
+        assert_json(&dec(&Type::JSONB, huge.as_bytes()), json!([null]));
+        let docs = array(oid::JSON, &[(1, 1)], &[bytes("1e400")]);
+        assert_json(&dec(&Type::JSON_ARRAY, &docs), json!([null]));
+        // The edge of the range, and an underflow, which is 0.
+        assert_json(
+            &dec(
+                &Type::JSON,
+                b"[1.7976931348623158e308,1.7976931348623159e308,1e-400]",
+            ),
+            json!([f64::MAX, null, 0]),
+        );
+        // Not JSON numbers, so still not JSON.
+        assert!(dec_err(&Type::JSON, b"[01e400]").contains("json"));
+        assert!(dec_err(&Type::JSON, b"[1.e400]").contains("json"));
+        assert!(dec_err(&Type::JSON, b"[1e400.5]").contains("json"));
+    }
+
+    #[test]
+    fn a_lone_surrogate_in_json_is_the_replacement_character() {
+        // Deliberate difference: JSON.parse keeps a lone UTF-16 surrogate,
+        // which JSON.stringify writes as an escape ("\ud800"). A Rust string
+        // cannot hold one, so it reads as U+FFFD: the same 3 UTF-8 bytes and
+        // 1 UTF-16 unit, so the caps count it alike. Only json can hold one:
+        // jsonb rejects an unpaired surrogate.
+        assert_eq!(dec(&Type::JSON, br#""\ud800""#), text("\u{FFFD}"));
+        assert_json(
+            &dec(&Type::JSON, br#"{"k":"\ud800A\udc00"}"#),
+            json!({"k": "\u{FFFD}A\u{FFFD}"}),
+        );
+        assert_json(
+            &dec(&Type::JSON, br#"{"\uDBFF":["\ud800\u0041"]}"#),
+            json!({"\u{FFFD}": ["\u{FFFD}A"]}),
+        );
+        // A pair is one character, as JSON.parse reads it, also after a
+        // lone surrogate; an escaped backslash is not an escape.
+        assert_eq!(dec(&Type::JSON, br#""\ud83d\ude00""#), text("\u{1F600}"));
+        assert_eq!(
+            dec(&Type::JSON, br#""\ud800\ud800\udc00""#),
+            text("\u{FFFD}\u{10000}")
+        );
+        assert_eq!(dec(&Type::JSON, br#""\\ud800""#), text(r"\ud800"));
+        let docs = array(oid::JSON, &[(1, 1)], &[bytes(r#""\udc00""#)]);
+        assert_eq!(
+            dec(&Type::JSON_ARRAY, &docs),
+            Cell::List(vec![Cell::Json(json!("\u{FFFD}"))])
         );
     }
 
