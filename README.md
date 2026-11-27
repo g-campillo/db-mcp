@@ -3,8 +3,8 @@
 A single MCP server that runs SQL against **PostgreSQL, SQL Server, or Oracle**,
 where the CRUD operations the agent may perform are controlled per project.
 
-- One command, three databases (pure-JavaScript drivers — **no Oracle Instant
-  Client, no ODBC**; node-oracledb runs in Thin mode).
+- One command, three databases (pure-Rust drivers: tokio-postgres, tiberius and
+  the oracledb crate, a thin driver — **no Oracle Instant Client, no ODBC**).
 - **One process serves exactly one database**, defined entirely by the project's
   own `.mcp.json`. There is no way for the agent to reach any other database.
 - Permissions (`read` / `create` / `update` / `delete`, **read-only by default**),
@@ -26,15 +26,18 @@ disk.
 
 | Engine | Supported | Verified against |
 |--------|-----------|------------------|
-| PostgreSQL | 9.5+ | **14**, 16 |
-| SQL Server | 2012+ (TDS 7.4) | **2019**, 2022 |
-| Oracle | 12.1+ | **18c XE**, 21c XE, 23 Free |
+| PostgreSQL | 9.5+ | 16 |
+| SQL Server | 2008+ (TDS 7.3) | 2019 |
+| Oracle | 12.1+ | 23 Free |
 
-The floors come from the drivers themselves: `tedious` speaks TDS 7.4 (SQL
-Server 2012 onward) and node-oracledb's Thin mode reaches Oracle Database 12.1
-and later. Every version in the "verified" column ran the full smoke suite —
-all five tools plus every permission denial — with no behavioural difference
-between them. Oracle 19c sits inside the tested range on both sides.
+The SQL Server and Oracle floors come from the drivers themselves: tiberius
+speaks TDS 7.3 and later and lists SQL Server 2008 onward as supported (its CI
+tests 2017, 2019 and 2022), and the oracledb crate connects to Oracle Database
+12, 18, 19, 21 and 26. tokio-postgres names no minimum server version. Every
+version in the "verified" column ran the full smoke suite with this build — all
+five tools plus every permission denial. The TypeScript build (0.5.0) was also
+verified on PostgreSQL 14, SQL Server 2022 and Oracle 18c XE and 21c XE, with
+the same catalog SQL this build runs.
 
 Nothing in the catalog queries is version-specific: they use
 `information_schema` / `sys.*` / `all_*` views that have been stable for well
@@ -42,11 +45,12 @@ over a decade.
 
 ### The one real version trap (Oracle)
 
-It is not the server version — it is the **account's password verifier**. Thin
-mode requires an 11G or newer verifier. An account carrying only the legacy 10G
-verifier fails with `NJS-116` no matter how new the database is, which is easy
-to hit on a long-lived Oracle 19 estate. SQL*Plus still works on such an
-account, so it looks like db-mcp has the password wrong.
+It is not the server version — it is the **account's password verifier**. The
+oracledb crate is a thin driver, and thin drivers require an 11G or newer
+verifier. An account carrying only the legacy 10G verifier fails with
+`not implemented: password verifier type 0x939` no matter how new the database
+is, which is easy to hit on a long-lived Oracle 19 estate. SQL*Plus still works
+on such an account, so it looks like db-mcp has the password wrong.
 
 db-mcp turns that error into an explanation, including the query to confirm it:
 
@@ -68,28 +72,32 @@ on-prem instances use, `trustservercertificate=true` as well:
 sqlserver://user:pass@host:1433?database=db&encrypt=true&trustservercertificate=true
 ```
 
-Without the second flag, Node rejects the self-signed certificate. That is
-correct behaviour, and the error says so.
+Without the second flag, the TLS layer (macOS's own, through native-tls)
+rejects the self-signed certificate. That is correct behaviour, and the error
+says so.
 
 ## Install
 
-Requires Node 20+.
+Requires Rust 1.89 or newer.
 
 ```sh
-npm install
-npm run build
-npm link          # puts db-mcp on your PATH, so .mcp.json can just say "db-mcp"
+cargo build --release     # target/release/db-mcp (and the smoke harness, target/release/smoke)
 ```
 
-`npm link` symlinks this checkout, so after changing code you only need
-`npm run build` — the linked command picks it up.
+To put `db-mcp` on your PATH, so `.mcp.json` can just say `"command": "db-mcp"`:
+
+```sh
+npm unlink -g db-mcp      # only if the old Node build is linked; skip it otherwise
+cargo install --path .    # copies db-mcp (and smoke) into ~/.cargo/bin
+```
+
+`~/.cargo/bin` must be on the PATH your MCP client starts servers with, or
+`"command": "db-mcp"` will not be found. `cargo install` copies the binary
+rather than linking the checkout, so after changing code re-run
+`cargo install --path .`.
 
 Then run `db-mcp` with no arguments to see every command, environment variable
 and DSN format on one screen.
-
-Other scripts: `npm test` (unit tests), `npm run typecheck`, `npm run dev`
-(run from source without building — `npm run dev serve` to serve MCP from
-source), `npm run smoke` (integration harness).
 
 ## Configure
 
@@ -101,7 +109,7 @@ in the macOS Keychain and `DB_DSN_CMD` pulls it out.
 {
   "mcpServers": {
     "db": {
-      "command": "db-mcp",                     // on PATH after `npm link`
+      "command": "db-mcp",                     // on PATH after cargo install
       "env": {
         "DB_DRIVER": "oracle",                 // postgres | sqlserver | oracle
         "DB_PERMISSIONS": "read,create,update,delete",
@@ -253,9 +261,9 @@ parameter.
 The introspection tools require `read` permission.
 
 `DB_MAX_ROWS` bounds what is **fetched**, not merely what is returned: reads
-stream through a server-side cursor (Postgres), a cancellable row stream (SQL
-Server) or the driver's own `maxRows` (Oracle), so `SELECT *` against a large
-table stays cheap.
+go through a server-side cursor (Postgres), a row stream that is cancelled at
+the cap (SQL Server) or a fetch of at most one row past the cap (Oracle), so
+`SELECT *` against a large table stays cheap.
 
 ## Audit log
 
@@ -314,80 +322,241 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO app_ro;
   yet); `list_tables` excludes materialized views.
 - The audit log has no built-in rotation and is not fsync'd per line.
 - The keychain CLI is macOS-only (it shells out to `security`); the MCP server
-  itself runs anywhere Node does.
+  itself runs anywhere the binary builds.
 
 ### Differences from the Go build
 
 Two driver-level behaviours differ, both deliberate:
 
-- **Postgres `bigint`/`numeric` arrive as strings.** `pg` returns them that way,
-  where Go's pgx returned integers. Keeping the string avoids silent precision
-  loss when a value exceeds `Number.MAX_SAFE_INTEGER` during JSON serialisation.
+- **Postgres `bigint`/`numeric` arrive as strings**, where Go's pgx returned
+  integers. Keeping the string avoids silent precision loss when a client reads
+  a value beyond 2^53 into a double during JSON parsing.
 - **Timestamps render in UTC** (`2026-07-29T12:34:56.000Z`) rather than with a
   local offset. Same instant, different spelling.
+
+### Differences from the TypeScript build (0.5.0)
+
+1.0.0 is a port of the TypeScript build and behaves like it: the same command
+and routing, every `DB_*` variable, the same five tools (names, descriptions,
+input schemas, validation, error texts and JSON output), the same audit lines,
+and the same CLI prompts, messages and exit codes. These differences are
+deliberate:
+
+- **Error wording from the drivers.** Errors raised by tokio-postgres, tiberius
+  or the oracledb crate keep their own wording, e.g. `error connecting to
+  server: Connection refused (os error 61)` where node-postgres said `connect
+  ECONNREFUSED 127.0.0.1:1`. Messages the server sends are unchanged on
+  Postgres and SQL Server; Oracle's `ORA-` messages come without
+  node-oracledb's `Help:` line, and a failed Oracle connection attempt reports
+  about a second later. File errors use the OS's wording (`Permission denied
+  (os error 13)` rather than `EACCES`), an error with no message at all reads
+  `Error`, and a failed `security add-generic-password` that wrote nothing to
+  stderr shows `<dsn>` where the TypeScript showed the secret itself.
+- **Unusual Postgres values.** Types without a decoding rule (ranges, bit
+  strings, `tsvector`, composites, the other geometric types, arrays of
+  those, ...) render as `<unsupported type NAME>` where the TypeScript returned
+  their text form. `money` is formatted as `$1,234.56`, assuming two fraction
+  digits and a C or en_US `lc_monetary`. Instants beyond ±262,142 years count
+  as invalid dates. A `json`/`jsonb` value nested deeper than 512 levels fails
+  with `a json value nested deeper than 512 levels`, and a lone UTF-16
+  surrogate escape in a `json` value comes back as U+FFFD.
+- **Unusual SQL Server values.** tiberius decodes every type, so nothing
+  renders as a placeholder, but CLR types (`geography`, `geometry`,
+  `hierarchyid`) come back as their bytes where the TypeScript parsed
+  `geography` and `geometry` into objects, and malformed UTF-16 in
+  `nvarchar` data reads as U+FFFD.
+- **Unusual Oracle values.** `BLOB` and `NCLOB` render as UTF-8 text (the
+  TypeScript failed the whole result on them); interval, `VECTOR`, `REF
+  CURSOR` and object values render as `<unsupported type DB_TYPE_...>`;
+  `XMLTYPE` columns fail the query with `unsupported database type
+  DB_TYPE_XMLTYPE`; objects in `JSON` columns list their keys in name order,
+  not stored order; `NUMBER`'s positive infinity reads as `1e125`, not
+  `1e126`.
+- **Postgres connections.** Only the `ssl` and `sslmode` DSN options are
+  honoured: `sslrootcert`, `sslcert`, `sslkey`, `uselibpqcompat=true` and
+  `sslnegotiation=direct` fail with `postgres DSN option "<name>" is not
+  supported`, other options are ignored, and `PG*` environment variables and
+  `~/.pgpass` are not read. TLS certificates are verified against the macOS
+  trust store, not Node's CA bundle. A query timeout under 1 ms is 1 ms (the
+  TypeScript sent 0, meaning none), and waiting for a free pool connection has
+  no 10-second limit.
+- **SQL Server connections.** Writes run through `sp_executesql`, the only way
+  tiberius reports row counts, so a temp table a write creates ends with it.
+  Catalog parameters are named `@P1`/`@P2` (were `@p1`/`@p2`). A connection
+  whose request was cancelled (a cap or a timeout) is usually closed rather
+  than reused.
+- **Oracle connections.** The connection hints (the 10G verifier, `ORA-28040`)
+  are applied whenever a connection is opened for a call; the TypeScript only
+  applied them when the pool was created, where they could not fire. The pool
+  has no idle timeout: idle connections stay open and each one is pinged when
+  reused, and closing waits for calls still running.
+- **Concurrent first calls** made while the connection fails to open each retry
+  instead of sharing one failure.
+- **Prompts.** When input ends before a required answer, a valid choice or a
+  valid port, the command stops with `input ended before every question was
+  answered` (exit 1); the TypeScript asked again forever. Ports above 65535 are
+  rejected and asked for again. On a terminal the password is read from
+  `/dev/tty` with echo off.
+- **Help and argument errors.** Per-command help (`db-mcp keychain --help`,
+  `db-mcp help keychain`) and the layout of argument errors come from clap;
+  exit codes and streams are kept, and the overview screen still matches the
+  TypeScript character for character. `db-mcp help keychain add` shows
+  `add`'s help (the TypeScript showed `keychain`'s), and `--help` or
+  `--version` given together with an argument error reports the error and
+  exits 1.
+- **Malformed MCP requests** (e.g. `"arguments": null`) and unknown JSON-RPC
+  methods are answered by rmcp's own handling and wording.
+- **The smoke harness** takes the `db-mcp` binary to run (by default the one
+  next to it) rather than a script, and reports setup failures in Rust's
+  wording.
 
 ## Layout
 
 ```
 src/
-  index.ts        entry — piped bare launch serves MCP, anything else is the CLI
-  server.ts       serveStdio + McpServer
-  tools.ts        the 5 MCP tools
-  permissions.ts  SQL classifier and permission gate  ← security-critical
-  config.ts       DB_* env -> ResolvedConfig
-  connection.ts   lazy handle, DSN resolution
-  audit.ts        JSONL auditor
-  dsn.ts          build/parse the three DSN formats
-  keychain.ts     macOS `security` shell-out
-  db/             DbAdapter seam + postgres / mssql / oracle adapters
-  cli/            commander wiring, overview screen, prompts, connection probe
+  main.rs             entry — piped bare launch serves MCP, anything else is the CLI
+  lib.rs              the library behind both binaries; VERSION
+  server.rs           serves MCP over stdio (rmcp)
+  tools.rs            the 5 MCP tools
+  permissions.rs      SQL classifier and permission gate  ← security-critical
+  config.rs           DB_* env -> ResolvedConfig
+  connection.rs       lazy connection; DSN from DB_DSN_CMD, DB_DSN or the fields
+  audit.rs            JSONL auditor
+  dsn.rs              build/parse the three DSN formats
+  drivers.rs          driver names, aliases and default ports
+  duration.rs         Go-style durations for DB_QUERY_TIMEOUT
+  keychain.rs         macOS `security` shell-out
+  paths.rs            per-user config directory
+  errors.rs           error messages worth showing
+  js.rs               JavaScript string semantics (trim, \s, UTF-16 length)
+  json.rs             JSON output byte for byte as JSON.stringify(v, null, 2)
+  db/
+    mod.rs            result model and the DbAdapter seam
+    rows.rs           row and byte caps
+    normalize.rs      cell caps and value normalisation
+    pool.rs           small async connection pool
+    postgres.rs       PostgreSQL adapter (tokio-postgres)
+    pg_values.rs      Postgres value decoding
+    mssql.rs          SQL Server adapter (tiberius)
+    oracle.rs         Oracle adapter (oracledb crate)
+    oracle_values.rs  Oracle value conversion and connection hints
+  cli/
+    mod.rs            launch routing and the clap command tree
+    help.rs           the overview screen
+    style.rs          colour detection and escape codes
+    logger.rs         console output
+    prompt.rs         interactive prompts
+    keychain.rs       keychain add/update/list/rename/test/delete
+    probe.rs          connection tests
+  bin/smoke.rs        integration harness: an MCP client that drives db-mcp
+tests/
+  cli.rs              the binary's CLI end to end
+  server.rs           the MCP server end to end over JSON-RPC
 ```
 
 ## Test
 
 ```sh
-npm test        # classifier (security-critical core), config parsing, DSN
-                # round-trips, cell caps, keychain parsing, error formatting
+cargo test                                  # hermetic: no Docker, network or Keychain
+cargo clippy --all-targets -- -D warnings
 ```
+
+`cargo test` covers the classifier (security-critical core), config parsing,
+DSN round-trips, value decoding, cell caps, keychain parsing, error formatting,
+the CLI and the MCP server end to end.
+
+The adapters also have live tests, ignored by default, that run against the
+containers in [Checking other database versions](#checking-other-database-versions).
+Each reads its DSN from an environment variable; always run them with a module
+filter:
+
+```sh
+TZ=America/New_York DB_MCP_TEST_PG_DSN=postgres://postgres:smoke@127.0.0.1:55432/postgres \
+    cargo test --lib db::postgres -- --ignored
+DB_MCP_TEST_MSSQL_DSN='sqlserver://sa:Smoke!Passw0rd@127.0.0.1:51433?database=master' \
+    cargo test --lib db::mssql -- --ignored
+TZ=America/New_York DB_MCP_TEST_ORACLE_DSN=oracle://smoke:smoke@127.0.0.1:51521/FREEPDB1 \
+    cargo test --lib db::oracle -- --ignored
+```
+
+**Never run `cargo test -- --ignored` without a filter:**
+`keychain::tests::live_round_trip` writes to (and deletes from) your login
+Keychain.
 
 ### Smoke harness
 
-`src/smoke.ts` launches the built command over stdio as a real MCP client and
-exercises every tool against a live database:
+`src/bin/smoke.rs` builds a second binary, `smoke`, that launches `db-mcp`
+over stdio as a real MCP client and runs twelve steps against a live database:
+every tool, an insert, a database error, and four statements the permission
+gate must deny. It runs the `db-mcp` next to it and passes on the `DB_*`
+variables, so build both and configure it like the server:
 
 ```sh
-docker run -d --name db-mcp-smoke -p 5434:5432 -e POSTGRES_PASSWORD=smoke postgres:16
-docker exec db-mcp-smoke psql -U postgres -c \
-  "CREATE TABLE widgets (id int primary key, name text);"
+docker run -d --name db-mcp-smoke-pg -p 55432:5432 -e POSTGRES_PASSWORD=smoke postgres:16
+until docker exec db-mcp-smoke-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; do sleep 1; done
+docker exec db-mcp-smoke-pg psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE TABLE widgets (id int primary key, name text); CREATE TABLE gadgets (id int primary key, widget_id int references widgets(id), label text unique); CREATE INDEX gadgets_widget_idx ON gadgets (widget_id); INSERT INTO widgets VALUES (1, 'one'), (2, 'two');"
 
-npm run build
-env DB_DRIVER=postgres DB_HOST=localhost DB_PORT=5434 DB_USER=postgres \
-    DB_PASSWORD=smoke DB_NAME=postgres DB_PERMISSIONS=read,create \
-    npm run smoke
+cargo build --release && env DB_DRIVER=postgres DB_HOST=127.0.0.1 DB_PORT=55432 \
+    DB_USER=postgres DB_PASSWORD=smoke DB_NAME=postgres \
+    DB_PERMISSIONS=read,create DB_AUDIT_DISABLED=true target/release/smoke
 ```
 
-Set `DB_DSN` (or `DB_DSN_CMD`) instead of the discrete fields to exercise the
-full-DSN path. Prerequisites: a `widgets(id int primary key, name text)` table
-and `read,create` but **not** delete — the harness asserts the delete, drop,
-unfiltered-delete and multi-statement steps are denied. It inserts `id = 99`, so
-delete that row between runs.
+It prints `ALL OK`, or `SMOKE FAIL: ...` on stderr with exit 1. Set `DB_DSN`
+(or `DB_DSN_CMD`) instead of the discrete fields to exercise the full-DSN path,
+and pass a path (`target/release/smoke <path-to-db-mcp>`) to test another
+binary. Prerequisites: a `widgets(id, name)` table and `read,create` but
+**not** delete — the harness asserts the delete, drop, unfiltered-delete and
+multi-statement steps are denied. `DB_AUDIT_DISABLED=true` keeps the run out of
+your audit log. It inserts `id = 99`, so delete that row between runs:
+
+```sh
+docker exec db-mcp-smoke-pg psql -U postgres -c "DELETE FROM widgets WHERE id = 99"
+```
 
 ### Checking other database versions
 
-The same harness is how the support matrix above was established. Each engine
-needs only a `widgets` table and an account with `read,create`:
+The same harness is how the support matrix above was established. SQL Server
+(allow a minute or two to start, longer under emulation on Apple silicon):
 
 ```sh
-# PostgreSQL — any tag
-docker run -d -p 5435:5432 -e POSTGRES_PASSWORD=smoke postgres:14
+docker run -d --name db-mcp-smoke-mssql -p 51433:1433 -e ACCEPT_EULA=Y \
+    -e 'MSSQL_SA_PASSWORD=Smoke!Passw0rd' mcr.microsoft.com/mssql/server:2019-latest
+sqlcmd() { docker exec db-mcp-smoke-mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P 'Smoke!Passw0rd' -b "$@"; }
+until sqlcmd -Q "SELECT 1" >/dev/null 2>&1; do sleep 2; done
+sqlcmd -Q "CREATE TABLE widgets (id int primary key, name nvarchar(100)); CREATE TABLE gadgets (id int primary key, widget_id int references widgets(id), label nvarchar(100) unique); CREATE INDEX gadgets_widget_idx ON gadgets (widget_id); INSERT INTO widgets VALUES (1, N'one'), (2, N'two');"
 
-# SQL Server — 2019 or 2022
-docker run -d -p 1435:1433 -e ACCEPT_EULA=Y \
-  -e MSSQL_SA_PASSWORD='Smoke!Passw0rd' mcr.microsoft.com/mssql/server:2019-latest
-
-# Oracle — XE images cover 18c/21c, oracle-free covers 23; service XEPDB1 / FREEPDB1
-docker run -d -p 1524:1521 -e ORACLE_PASSWORD=smoke gvenzl/oracle-xe:18-slim
+env DB_DRIVER=sqlserver DB_DSN='sqlserver://sa:Smoke!Passw0rd@127.0.0.1:51433?database=master' \
+    DB_PERMISSIONS=read,create DB_AUDIT_DISABLED=true target/release/smoke
+sqlcmd -Q "DELETE FROM widgets WHERE id = 99"     # between runs
 ```
 
-Then point the harness at each in turn. A version that passes all twelve steps
-behaves identically to the ones in the table.
+Oracle (the first start takes a few minutes):
+
+```sh
+docker run -d --name db-mcp-smoke-ora -p 51521:1521 -e ORACLE_PASSWORD=smoke \
+    -e APP_USER=smoke -e APP_USER_PASSWORD=smoke gvenzl/oracle-free:23-slim
+until docker logs db-mcp-smoke-ora 2>&1 | grep -q 'DATABASE IS READY TO USE!'; do sleep 5; done
+docker exec -i db-mcp-smoke-ora sqlplus -s smoke/smoke@//localhost/FREEPDB1 <<'SQL'
+WHENEVER SQLERROR EXIT FAILURE
+CREATE TABLE widgets (id NUMBER PRIMARY KEY, name VARCHAR2(100));
+CREATE TABLE gadgets (id NUMBER PRIMARY KEY, widget_id NUMBER REFERENCES widgets(id), label VARCHAR2(100) UNIQUE);
+CREATE INDEX gadgets_widget_idx ON gadgets (widget_id);
+INSERT INTO widgets VALUES (1, 'one');
+INSERT INTO widgets VALUES (2, 'two');
+COMMIT;
+SQL
+
+env DB_DRIVER=oracle DB_HOST=127.0.0.1 DB_PORT=51521 DB_USER=smoke DB_PASSWORD=smoke \
+    DB_NAME=FREEPDB1 DB_PERMISSIONS=read,create DB_AUDIT_DISABLED=true target/release/smoke
+printf 'DELETE FROM widgets WHERE id = 99;\nCOMMIT;\n' | docker exec -i db-mcp-smoke-ora sqlplus -s smoke/smoke@//localhost/FREEPDB1     # between runs
+```
+
+For another version, change the image: any `postgres` tag,
+`mcr.microsoft.com/mssql/server:2022-latest`, or `gvenzl/oracle-xe:21-slim`
+and `gvenzl/oracle-xe:18-slim`, whose service is `XEPDB1` instead of
+`FREEPDB1`. A version that passes all twelve steps behaves identically to the
+ones in the table. Remove the containers afterwards:
+
+```sh
+docker rm -f db-mcp-smoke-pg db-mcp-smoke-mssql db-mcp-smoke-ora
+```
