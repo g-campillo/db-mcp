@@ -2,14 +2,18 @@
 //! command tree, and what each command prints.
 
 pub mod help;
+pub mod keychain;
 pub mod logger;
+pub mod prompt;
 pub mod style;
 
 use std::ffi::OsString;
 
 use clap::{Arg, ArgAction, ArgMatches, ColorChoice, Command};
 
+use self::keychain::MacKeychain;
 use self::logger::Console;
+use self::prompt::Prompter;
 use self::style::{Style, help_width, stderr_is_tty, stdout_is_tty};
 
 /// What a launch of db-mcp is for.
@@ -179,11 +183,41 @@ pub fn run(args: Vec<OsString>) -> i32 {
             1
         }
         ["keychain", HELP] => help_command(&mut console, &["keychain"], operands(path[1].1)),
+        [
+            "keychain",
+            action @ ("add" | "update" | "list" | "rename" | "delete"),
+        ] => keychain_command(&mut console, action, path[1].1),
         _ => {
             console.error(&format!(
                 "db-mcp {} is not available in this build yet",
                 names.join(" ")
             ));
+            1
+        }
+    }
+}
+
+/// Runs `keychain <action>` on the login Keychain, reading answers from
+/// stdin. An error is printed on one line and exits 1.
+fn keychain_command(console: &mut Console, action: &str, args: &ArgMatches) -> i32 {
+    let store = MacKeychain;
+    let mut prompter = Prompter::stdin();
+    let arg = |id: &str| args.get_one::<String>(id).map(String::as_str);
+    let result = match action {
+        "add" => keychain::store_connection(&store, &mut prompter, console, arg("name"), false),
+        "update" => keychain::store_connection(&store, &mut prompter, console, arg("name"), true),
+        "list" => {
+            keychain::list_stored(&store, console);
+            Ok(())
+        }
+        "rename" => keychain::rename_stored(&store, &mut prompter, console, arg("old"), arg("new")),
+        "delete" => keychain::delete_stored(&store, &mut prompter, console, arg("name")),
+        _ => unreachable!("keychain_command is only called for the actions it runs"),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            console.error(&e.to_string());
             1
         }
     }
