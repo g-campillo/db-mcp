@@ -28,7 +28,7 @@ use crate::db::oracle_values::{
 use crate::db::rows::{RawRow, RowCollector, affected_result};
 use crate::db::{DbAdapter, QueryResult, SectionResult};
 use crate::drivers::SqlDriver;
-use crate::dsn::{oracle_connect_string, parse_dsn};
+use crate::dsn::{DsnParts, oracle_connect_string, parse_dsn};
 use crate::errors::error_message;
 use crate::json::{JsObject, js_number};
 
@@ -49,6 +49,22 @@ const PING_INTERVAL: Duration = Duration::ZERO;
 /// The most rows one fetch may ask Oracle for: more fails with ORA-01063
 /// (fetch row count exceeds MINSWORDMAXVAL).
 const MAX_FETCH_ROWS: u32 = i32::MAX as u32;
+
+/// Oracle's listener port, where a DSN that names no port connects.
+const DEFAULT_PORT: u16 = 1521;
+
+/// The connect string the pool opens connections with. A DSN without a port
+/// parses to port 0, which node-oracledb read as its default, 1521; the
+/// crate would try port 0 itself, so the default is filled in here.
+fn connect_string(parts: &DsnParts) -> String {
+    if parts.port != 0 {
+        return oracle_connect_string(parts);
+    }
+    oracle_connect_string(&DsnParts {
+        port: DEFAULT_PORT,
+        ..parts.clone()
+    })
+}
 
 /// What DBMS_XPLAN shows of the plan EXPLAIN PLAN just wrote.
 const PLAN_SQL: &str = "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY())";
@@ -77,7 +93,7 @@ impl OracleAdapter {
     /// opened none, so the credentials are first tried by the first call.
     pub async fn open(cfg: ResolvedConfig, dsn: &str) -> Result<Self> {
         let parts = parse_dsn(SqlDriver::Oracle, dsn)?;
-        let connect_string = oracle_connect_string(&parts);
+        let connect_string = connect_string(&parts);
         let pool = blocking(move || {
             let config = PoolConfig::default()
                 .set_credentials(&parts.user, &parts.password)
@@ -841,6 +857,17 @@ mod tests {
             connect_error(refused()).to_string(),
             "stream operation failed: Connection refused"
         );
+    }
+
+    #[test]
+    fn connect_string_uses_port_1521_when_the_dsn_names_no_port() {
+        let at = |dsn: &str| connect_string(&parse_dsn(SqlDriver::Oracle, dsn).unwrap());
+        assert_eq!(at("oracle://u:p@h/svc"), "h:1521/svc");
+        assert_eq!(
+            at("oracle://u:p@h/?SID=ORCL"),
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)(PORT=1521))(CONNECT_DATA=(SID=ORCL)))"
+        );
+        assert_eq!(at("oracle://u:p@h:51521/svc"), "h:51521/svc");
     }
 
     #[tokio::test]
