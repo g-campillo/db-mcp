@@ -16,12 +16,18 @@ use crate::js::{js_string_to_number, js_trim};
 /// again forever once input had ended.
 const INPUT_ENDED: &str = "input ended before every question was answered";
 
+/// U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR in UTF-8, where
+/// Node's readline also ends a line.
+const SEPARATORS: [&[u8]; 2] = ["\u{2028}".as_bytes(), "\u{2029}".as_bytes()];
+
 /// Asks the questions of one command and reads the answers.
 pub struct Prompter {
     input: Box<dyn BufRead>,
     /// Whether input is a terminal, where a password is read with echo off.
     tty: bool,
-    /// Input has ended: every later line is `None`.
+    /// The end of input has been reached: nothing more is read.
+    eof: bool,
+    /// A question found no line left to read, and every later one will too.
     ended: bool,
     /// The last line ended with `\r`, so a `\n` right after it is part of
     /// that line ending and not an empty line.
@@ -41,16 +47,18 @@ impl Prompter {
         Prompter {
             input,
             tty,
+            eof: false,
             ended: false,
             after_cr: false,
         }
     }
 
     /// The next line, without its ending, or `None` once input has ended.
-    /// A line ends at `\n`, `\r\n` or a lone `\r`, as in Node's readline,
-    /// and a last line with no ending still counts.
+    /// A line ends where Node's readline ends one, at `\n`, `\r\n`, a lone
+    /// `\r`, U+2028 or U+2029, and a last line with no ending still counts.
     fn next_line(&mut self) -> Option<String> {
-        if self.ended {
+        if self.eof {
+            self.ended = true;
             return None;
         }
         // Checked now rather than straight after the `\r`, so that a line
@@ -61,8 +69,12 @@ impl Prompter {
         let mut line = Vec::new();
         loop {
             let Some(byte) = self.peek_byte() else {
-                self.ended = true;
+                self.eof = true;
+                // Node's readline never flushes its decoder, so it drops a
+                // character that input ends in the middle of.
+                line.truncate(line.len() - unfinished_char_len(&line));
                 if line.is_empty() {
+                    self.ended = true;
                     return None;
                 }
                 break;
@@ -74,7 +86,13 @@ impl Prompter {
                     self.after_cr = true;
                     break;
                 }
-                _ => line.push(byte),
+                _ => {
+                    line.push(byte);
+                    if let Some(separator) = SEPARATORS.iter().find(|s| line.ends_with(s)) {
+                        line.truncate(line.len() - separator.len());
+                        break;
+                    }
+                }
             }
         }
         Some(String::from_utf8_lossy(&line).into_owned())
@@ -98,7 +116,9 @@ impl Prompter {
         self.next_line().unwrap_or_default()
     }
 
-    /// Fails when input has ended, as there is no answer left to ask for.
+    /// Fails once a question has found input ended, as there is no answer
+    /// left to ask for. The last line, even one with no ending, is still an
+    /// answer.
     fn fail_if_ended(&self) -> Result<()> {
         if self.ended {
             bail!(INPUT_ENDED);
@@ -144,6 +164,7 @@ impl Prompter {
                 // Ctrl-D on an empty line ends input, as it closed the
                 // TypeScript build's readline.
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    self.eof = true;
                     self.ended = true;
                     c.write_out("\n");
                     String::new()
@@ -197,6 +218,23 @@ impl Prompter {
     }
 }
 
+/// How many bytes at the end of `bytes` start a character still missing
+/// some of its bytes. As in Node's string decoder, the lead byte alone says
+/// how long the character should be, and at most three bytes follow it.
+fn unfinished_char_len(bytes: &[u8]) -> usize {
+    for (have, &byte) in (1..).zip(bytes.iter().rev().take(4)) {
+        let needs = match byte {
+            0x80..=0xBF => continue,
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return 0,
+        };
+        return if have < needs { have } else { 0 };
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufReader, Cursor};
@@ -206,7 +244,11 @@ mod tests {
     use crate::cli::style::Style;
 
     fn prompter(input: &str) -> Prompter {
-        Prompter::new(Box::new(Cursor::new(input.as_bytes().to_vec())), false)
+        prompter_bytes(input.as_bytes())
+    }
+
+    fn prompter_bytes(input: &[u8]) -> Prompter {
+        Prompter::new(Box::new(Cursor::new(input.to_vec())), false)
     }
 
     /// Asks with a prompter reading `input`: the result and what reached
@@ -252,6 +294,59 @@ mod tests {
         assert_eq!(lines(prompter("last")), some(&["last"]));
         assert_eq!(lines(prompter("\n\r\n\r\r")), some(&["", "", "", ""]));
         assert_eq!(lines(prompter("a\r")), some(&["a"]));
+    }
+
+    #[test]
+    fn next_line_ends_lines_at_the_unicode_line_and_paragraph_separators() {
+        assert_eq!(lines(prompter("a\u{2028}b\n")), some(&["a", "b"]));
+        assert_eq!(lines(prompter("a\u{2029}b")), some(&["a", "b"]));
+        assert_eq!(lines(prompter("a\u{2028}")), some(&["a"]));
+        assert_eq!(lines(prompter("\u{2028}\u{2029}")), some(&["", ""]));
+        assert_eq!(lines(prompter("\r\u{2028}")), some(&["", ""]));
+        assert_eq!(lines(prompter("a\r\n\u{2028}b")), some(&["a", "", "b"]));
+        // A lead byte the separator cuts short is replaced, as Node does.
+        assert_eq!(
+            lines(prompter_bytes(b"\xe2\xe2\x80\xa8x")),
+            some(&["\u{fffd}", "x"])
+        );
+        let split =
+            BufReader::with_capacity(1, Cursor::new("a\u{2028}b\u{2029}".as_bytes().to_vec()));
+        assert_eq!(
+            lines(Prompter::new(Box::new(split), false)),
+            some(&["a", "b"])
+        );
+    }
+
+    /// Node's readline never flushes its string decoder, so a character that
+    /// input ends in the middle of is dropped. Every expected value was
+    /// captured from Node 24's readline with the same piped bytes.
+    #[test]
+    fn next_line_drops_a_character_that_input_ends_in_the_middle_of() {
+        for (input, want) in [
+            (&b"wr\xe2\x80"[..], &["wr"][..]),
+            (b"\xe2\x80", &[]),
+            (b"a\xc3", &["a"]),
+            (b"ab\xf0\x9f\x98", &["ab"]),
+            (b"a\r\xe2", &["a"]),
+            // The lead byte alone says how long the character should be.
+            (b"a\n\xc0", &["a"]),
+            (b"a\n\xed\xa0", &["a"]),
+            (b"a\n\xf0\x80", &["a"]),
+            // Nothing is cut short in these.
+            (b"ab\xf0\x9f\x98\x80", &["ab\u{1f600}"]),
+            (b"a\xe2\x80\n", &["a\u{fffd}"]),
+            (b"\xc0\n", &["\u{fffd}"]),
+            (b"\xff", &["\u{fffd}"]),
+            (b"x\xf8", &["x\u{fffd}"]),
+            (b"\x80\x80\x80", &["\u{fffd}\u{fffd}\u{fffd}"]),
+            (b"x\xe2\x80\x80\x80", &["x\u{2000}\u{fffd}"]),
+            (
+                b"x\xf0\x80\x80\x80\x80",
+                &["x\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"],
+            ),
+        ] {
+            assert_eq!(lines(prompter_bytes(input)), some(want), "{input:?}");
+        }
     }
 
     #[test]
@@ -312,9 +407,12 @@ mod tests {
         let (err, out) = asked("", |p, c| p.required(c, "Name").unwrap_err());
         assert_eq!(err.to_string(), INPUT_ENDED);
         assert_eq!(out, "  ? Name ");
-        let (err, out) = asked("\n", |p, c| p.required(c, "Name").unwrap_err());
-        assert_eq!(err.to_string(), INPUT_ENDED);
-        assert_eq!(out, "  ? Name     (required)\n  ? Name ");
+        // A last line with no ending is still an answer.
+        for input in ["\n", "  "] {
+            let (err, out) = asked(input, |p, c| p.required(c, "Name").unwrap_err());
+            assert_eq!(err.to_string(), INPUT_ENDED, "{input:?}");
+            assert_eq!(out, "  ? Name     (required)\n  ? Name ", "{input:?}");
+        }
     }
 
     #[test]
@@ -353,12 +451,15 @@ mod tests {
     #[test]
     fn choice_fails_once_input_has_ended() {
         let options = ["a", "b"];
-        let (err, out) = asked("c\n", |p, c| p.choice(c, "Pick", &options).unwrap_err());
-        assert_eq!(err.to_string(), INPUT_ENDED);
-        assert_eq!(
-            out,
-            "  ? Pick (a/b)     please enter one of: a, b\n  ? Pick (a/b) "
-        );
+        // A last line with no ending is still an answer.
+        for input in ["c\n", "c"] {
+            let (err, out) = asked(input, |p, c| p.choice(c, "Pick", &options).unwrap_err());
+            assert_eq!(err.to_string(), INPUT_ENDED, "{input:?}");
+            assert_eq!(
+                out, "  ? Pick (a/b)     please enter one of: a, b\n  ? Pick (a/b) ",
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
@@ -382,10 +483,24 @@ mod tests {
     }
 
     #[test]
-    fn port_fails_once_input_has_ended() {
-        let (err, out) = asked("abc", |p, c| p.port(c, 5432).unwrap_err());
+    fn port_takes_the_default_once_input_has_ended() {
+        let retry = "  ? Port (5432)     enter a positive port number\n";
+        // A last line with no ending is still an answer.
+        for input in ["abc\n", "abc"] {
+            let (port, out) = asked(input, |p, c| p.port(c, 5432).unwrap());
+            assert_eq!(port, 5432, "{input:?}");
+            assert_eq!(out, format!("{retry}  ? Port (5432) "), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn port_fails_once_input_has_ended_without_a_valid_default() {
+        let (err, out) = asked("abc", |p, c| p.port(c, 0).unwrap_err());
         assert_eq!(err.to_string(), INPUT_ENDED);
-        assert_eq!(out, "  ? Port (5432) ");
+        assert_eq!(
+            out,
+            "  ? Port (0)     enter a positive port number\n  ? Port (0) "
+        );
     }
 
     #[test]
