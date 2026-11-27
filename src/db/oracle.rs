@@ -9,6 +9,7 @@
 //! query timeout is the connection's call timeout, as callTimeout was.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use oracledb::{
@@ -32,11 +33,21 @@ use crate::json::{JsObject, js_number};
 
 /// oracle.ts's pool: no connection opened up front (poolMin 0), at most 5.
 /// Its 300-second idle timeout (poolTimeout) has no counterpart in the
-/// crate's PoolConfig, so idle connections stay open until the pool closes;
-/// one idle for 60 seconds is pinged before it is reused, as
-/// node-oracledb's poolPingInterval did.
+/// crate's PoolConfig, so idle connections stay open until the pool closes.
 const MIN_CONNECTIONS: usize = 0;
 const MAX_CONNECTIONS: usize = 5;
+
+/// How long a pooled connection may sit idle before it is pinged on reuse:
+/// no time at all. node-oracledb saw on its socket at once when the
+/// database or the network closed an idle connection, and replaced it; the
+/// crate only finds out by using it. With poolPingInterval's 60 seconds the
+/// first call within a minute of such a drop failed on the dead connection,
+/// so every reuse pings instead, at the cost of one round trip per call.
+const PING_INTERVAL: Duration = Duration::ZERO;
+
+/// The most rows one fetch may ask Oracle for: more fails with ORA-01063
+/// (fetch row count exceeds MINSWORDMAXVAL).
+const MAX_FETCH_ROWS: u32 = i32::MAX as u32;
 
 /// What DBMS_XPLAN shows of the plan EXPLAIN PLAN just wrote.
 const PLAN_SQL: &str = "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY())";
@@ -61,7 +72,8 @@ impl OracleAdapter {
                 .set_connect_string(&connect_string)
                 .map_err(connect_error)?
                 .set_min_connections(MIN_CONNECTIONS)
-                .set_max_connections(MAX_CONNECTIONS);
+                .set_max_connections(MAX_CONNECTIONS)
+                .set_ping_interval(Some(PING_INTERVAL));
             oracledb::create_pool(config).map_err(connect_error)
         })
         .await?;
@@ -254,7 +266,7 @@ fn read_rows(
     params: &[String],
     collector: &mut RowCollector,
 ) -> Result<()> {
-    let batch = u32::try_from(collector.read_size()).unwrap_or(u32::MAX);
+    let batch = fetch_rows(collector.read_size());
     let binds: Vec<&dyn ToDbValue> = params.iter().map(|p| p as &dyn ToDbValue).collect();
     let cursor = conn
         .statement(sql)
@@ -284,6 +296,13 @@ fn read_rows(
         }
     }
     Ok(())
+}
+
+/// Rows asked for per fetch: the read size, so a capped read takes one round
+/// trip, but at most [`MAX_FETCH_ROWS`], so a cap of i32::MAX or more (an
+/// "unlimited" DB_MAX_ROWS) reads in fetches Oracle accepts.
+fn fetch_rows(read_size: usize) -> u32 {
+    u32::try_from(read_size).map_or(MAX_FETCH_ROWS, |n| n.min(MAX_FETCH_ROWS))
 }
 
 /// A column value as node-oracledb read it, by the column's kind; NULL is
@@ -682,6 +701,23 @@ mod tests {
         );
 
         assert!(oracle_search("Wid", "view", "").is_empty());
+    }
+
+    #[test]
+    fn a_fetch_asks_for_the_read_size_but_never_more_than_oracle_accepts() {
+        let read_size =
+            |max_rows: &str| RowCollector::new(&cfg_with(&[("DB_MAX_ROWS", max_rows)])).read_size();
+        assert_eq!(fetch_rows(read_size("500")), 501);
+        assert_eq!(fetch_rows(read_size("2147483646")), 2_147_483_647);
+        for max_rows in [
+            "2147483647",
+            "3000000000",
+            "4294967295",
+            "5000000000",
+            "18446744073709551615",
+        ] {
+            assert_eq!(fetch_rows(read_size(max_rows)), 2_147_483_647, "{max_rows}");
+        }
     }
 
     #[test]
@@ -1116,5 +1152,80 @@ mod tests {
             started.elapsed()
         );
         assert_still_serves(&db).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
+    async fn live_a_row_cap_past_what_one_fetch_may_ask_for_still_reads() {
+        for max_rows in ["2147483647", "4294967295", "18446744073709551615"] {
+            let db = live(&[("DB_MAX_ROWS", max_rows)]).await;
+            let read = db.run_read("SELECT 1 AS one FROM dual").await.unwrap();
+            assert_eq!(read.rows, [json!({"ONE": 1})], "{max_rows}");
+            let tables = db.list_tables("").await.unwrap();
+            assert_eq!(tables.row_count, 2, "{max_rows}");
+            db.describe_table("gadgets", "").await.unwrap();
+            db.search_schema("wid", "", "").await.unwrap();
+            db.explain("SELECT id FROM widgets").await.unwrap();
+            db.close().await;
+        }
+    }
+
+    /// A TCP relay to the live database that can close every connection it
+    /// carries at once, as a database or network dropping them would.
+    struct Relay {
+        addr: std::net::SocketAddr,
+        carried: Arc<Mutex<Vec<std::net::TcpStream>>>,
+    }
+
+    impl Relay {
+        fn start(upstream: String) -> Relay {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let carried = Arc::new(Mutex::new(Vec::new()));
+            let streams = carried.clone();
+            std::thread::spawn(move || {
+                for client in listener.incoming() {
+                    let client = client.unwrap();
+                    let server = std::net::TcpStream::connect(&upstream).unwrap();
+                    streams.lock().unwrap().push(client.try_clone().unwrap());
+                    let directions = [
+                        (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                        (server, client),
+                    ];
+                    for (mut from, mut to) in directions {
+                        std::thread::spawn(move || {
+                            let _ = std::io::copy(&mut from, &mut to);
+                            let _ = to.shutdown(std::net::Shutdown::Both);
+                        });
+                    }
+                }
+            });
+            Relay { addr, carried }
+        }
+
+        fn drop_connections(&self) {
+            for stream in self.carried.lock().unwrap().drain(..) {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
+    async fn live_a_pooled_connection_dropped_while_idle_is_replaced() {
+        let dsn = live_dsn();
+        let host_start = dsn.rfind('@').unwrap() + 1;
+        let host_end = dsn[host_start..]
+            .find('/')
+            .map_or(dsn.len(), |i| host_start + i);
+        let relay = Relay::start(dsn[host_start..host_end].to_owned());
+        let relayed = format!("{}{}{}", &dsn[..host_start], relay.addr, &dsn[host_end..]);
+        let db = OracleAdapter::open(cfg_with(&[]), &relayed).await.unwrap();
+        assert_still_serves(&db).await;
+        // The pool's idle connection is closed under it, well within a
+        // minute of its last use; the next call is not the one to find out.
+        relay.drop_connections();
+        assert_still_serves(&db).await;
+        db.close().await;
     }
 }
