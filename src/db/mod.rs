@@ -3,6 +3,7 @@
 
 pub mod mssql;
 pub mod normalize;
+pub mod oracle_values;
 pub mod pg_values;
 pub mod pool;
 pub mod postgres;
