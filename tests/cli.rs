@@ -208,12 +208,7 @@ fn help_for_an_unknown_command_is_a_usage_error() {
 
 #[test]
 fn commands_not_yet_ported_fail_with_a_stub_error() {
-    let cases: [&[&str]; 4] = [
-        &["test"],
-        &["serve"],
-        &["keychain", "test"],
-        &["keychain", "test", "x"],
-    ];
+    let cases: [&[&str]; 3] = [&["test"], &["keychain", "test"], &["keychain", "test", "x"]];
     for args in cases {
         let out = run(args);
         let command: Vec<&str> = args.iter().copied().take_while(|a| *a != "x").collect();
@@ -292,13 +287,51 @@ fn keychain_rename_and_delete_report_errors_on_stderr() {
     }
 }
 
+const NO_DATABASE: &str = "no database configured: set DB_DRIVER plus either DB_DSN_CMD (a command yielding the full connection string) or DB_HOST/DB_USER/DB_NAME in this project's .mcp.json env";
+
+/// The DB_* variables of a valid configuration whose database is never
+/// reached.
+const SERVER_ENV: [(&str, &str); 5] = [
+    ("DB_DRIVER", "postgres"),
+    ("DB_HOST", "h"),
+    ("DB_USER", "u"),
+    ("DB_NAME", "d"),
+    ("DB_AUDIT_DISABLED", "true"),
+];
+
 #[test]
 fn a_bare_launch_on_a_pipe_is_server_mode() {
     let out = run_with(&[], Stdio::piped());
     assert_eq!(out.code, 1);
     assert_eq!(out.stdout, "");
-    assert_eq!(
-        out.stderr,
-        "db-mcp: MCP server mode is not available in this build yet\n"
-    );
+    assert_eq!(out.stderr, format!("db-mcp: {NO_DATABASE}\n"));
+
+    // Input that ends at once is a client that went away.
+    let output = db_mcp(&[])
+        .envs(SERVER_ENV)
+        .stdin(Stdio::null())
+        .output()
+        .expect("db-mcp runs");
+    let out = outcome(output);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, "");
+}
+
+#[test]
+fn serve_forces_server_mode_after_the_banner() {
+    let out = run(&["serve"]);
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, format!("{BANNER}  ✘ {NO_DATABASE}\n"));
+
+    let output = db_mcp(&["serve"])
+        .envs(SERVER_ENV)
+        .stdin(Stdio::null())
+        .output()
+        .expect("db-mcp runs");
+    let out = outcome(output);
+    assert_eq!(out.code, 0);
+    assert_eq!(out.stdout, "");
+    assert_eq!(out.stderr, BANNER);
 }

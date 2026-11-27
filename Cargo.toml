@@ -19,6 +19,7 @@ libc = "0.2.191"
 native-tls = "0.2.18"
 percent-encoding = "2.3.2"
 postgres-native-tls = "0.5.3"
+rmcp = { version = "3.11.0", features = ["server", "transport-io"] }
 rpassword = "7.5.5"
 ryu-js = "1.0.4"
 serde = { version = "1.0.229", features = ["derive"] }

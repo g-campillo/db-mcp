@@ -8,6 +8,7 @@
 pub mod audit;
 pub mod cli;
 pub mod config;
+pub mod connection;
 pub mod db;
 pub mod drivers;
 pub mod dsn;
@@ -18,6 +19,8 @@ pub mod json;
 pub mod keychain;
 pub mod paths;
 pub mod permissions;
+pub mod server;
+pub mod tools;
 
 /// The db-mcp version, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

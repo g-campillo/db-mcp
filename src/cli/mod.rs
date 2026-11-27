@@ -184,6 +184,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
             1
         }
         ["keychain", HELP] => help_command(&mut console, &["keychain"], operands(path[1].1)),
+        ["serve"] => serve_command(&mut console),
         [
             "keychain",
             action @ ("add" | "update" | "list" | "rename" | "delete"),
@@ -193,6 +194,18 @@ pub fn run(args: Vec<OsString>) -> i32 {
                 "db-mcp {} is not available in this build yet",
                 names.join(" ")
             ));
+            1
+        }
+    }
+}
+
+/// `serve`: the MCP server, forced. An error is printed on one line and
+/// exits 1.
+fn serve_command(console: &mut Console) -> i32 {
+    match crate::server::run_server_blocking() {
+        Ok(()) => 0,
+        Err(e) => {
+            console.error(&error_message(&e));
             1
         }
     }
