@@ -8,10 +8,13 @@
 pub mod audit;
 pub mod cli;
 pub mod config;
+pub mod db;
 pub mod drivers;
 pub mod dsn;
 pub mod duration;
+pub mod errors;
 pub mod js;
+pub mod json;
 pub mod keychain;
 pub mod paths;
 pub mod permissions;

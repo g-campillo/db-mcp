@@ -15,6 +15,7 @@ use self::keychain::MacKeychain;
 use self::logger::Console;
 use self::prompt::Prompter;
 use self::style::{Style, help_width, stderr_is_tty, stdout_is_tty};
+use crate::errors::error_message;
 
 /// What a launch of db-mcp is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,7 +218,7 @@ fn keychain_command(console: &mut Console, action: &str, args: &ArgMatches) -> i
     match result {
         Ok(()) => 0,
         Err(e) => {
-            console.error(&e.to_string());
+            console.error(&error_message(&e));
             1
         }
     }
