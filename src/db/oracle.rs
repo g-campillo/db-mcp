@@ -17,6 +17,7 @@ use oracledb::{
     ToDbValue,
 };
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use crate::config::ResolvedConfig;
 use crate::db::normalize::{Cell, raw_json};
@@ -58,6 +59,17 @@ pub struct OracleAdapter {
     /// None once closed. Each call holds a handle of its own while it runs,
     /// so the pool closes once the last of them ends.
     pool: Mutex<Option<Arc<Pool>>>,
+    /// One permit per connection the pool may open, held by a call from
+    /// before it asks the pool for a connection until it has handed it back,
+    /// so calls beyond five wait here, as node-oracledb queued them. The
+    /// crate's pool must never have more callers than connections: it gives
+    /// a connection handed back to a waiting caller only if it needs no
+    /// ping, and one that does (every reuse, with [`PING_INTERVAL`] zero) is
+    /// queued for the pool's manager thread without waking it, so the caller
+    /// would wait until some later call came along. With a permit each, a
+    /// caller only waits while the pool opens or pings a connection, and
+    /// that finishing serves it.
+    connection_slots: Arc<Semaphore>,
 }
 
 impl OracleAdapter {
@@ -80,6 +92,7 @@ impl OracleAdapter {
         Ok(OracleAdapter {
             cfg,
             pool: Mutex::new(Some(Arc::new(pool))),
+            connection_slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         })
     }
 
@@ -91,9 +104,9 @@ impl OracleAdapter {
     }
 
     /// Borrows a connection with the query timeout applied and runs `work`
-    /// on it. Opening a connection fails with oracleConnectHint's
-    /// explanations, which oracle.ts only applied when creating the pool,
-    /// where with poolMin 0 they could not fire.
+    /// on it, once a connection slot is free. Opening a connection fails
+    /// with oracleConnectHint's explanations, which oracle.ts only applied
+    /// when creating the pool, where with poolMin 0 they could not fire.
     ///
     /// Handing the connection back rolls back a transaction left open (the
     /// rows EXPLAIN PLAN wrote, the locks of a SELECT ... FOR UPDATE), as
@@ -105,6 +118,12 @@ impl OracleAdapter {
     {
         let pool = self.pool()?;
         let timeout = self.cfg.timeout;
+        let slot = self
+            .connection_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| anyhow!("{err}"))?;
         blocking(move || {
             let mut conn = pool.acquire().map_err(connect_error)?;
             let result = conn
@@ -112,9 +131,11 @@ impl OracleAdapter {
                 .map_err(oracle_error)
                 .and_then(|()| work(&conn));
             let _ = conn.close();
-            // Dropped once the connection is back, so that if the pool was
-            // closed meanwhile this last handle can close it.
+            // Dropped once the connection is back: the pool handle so that if
+            // the pool was closed meanwhile this last handle can close it, the
+            // slot so that a call let in by it never finds all five busy.
             drop(pool);
+            drop(slot);
             result
         })
         .await
@@ -1227,5 +1248,38 @@ mod tests {
         relay.drop_connections();
         assert_still_serves(&db).await;
         db.close().await;
+    }
+
+    #[test]
+    #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
+    fn live_more_calls_at_once_than_the_pool_has_connections_all_finish() {
+        // Each call holds its connection for a second, so the pool's five are
+        // all busy while the other calls wait for one to come back.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let finished = runtime.block_on(async {
+            let db = live(&[]).await;
+            let calls =
+                (0..3 * MAX_CONNECTIONS).map(|_| db.run_write("BEGIN DBMS_SESSION.SLEEP(1); END;"));
+            let results = tokio::time::timeout(
+                Duration::from_secs(60),
+                futures_util::future::join_all(calls),
+            )
+            .await
+            .ok()?;
+            for result in results {
+                result.unwrap();
+            }
+            assert_still_serves(&db).await;
+            db.close().await;
+            Some(())
+        });
+        // A call still waiting for a connection blocks one of the runtime's
+        // threads for good; shutting down without waiting lets the test fail
+        // instead of hanging.
+        runtime.shutdown_background();
+        assert!(
+            finished.is_some(),
+            "calls were still waiting for a connection after 60 s"
+        );
     }
 }
