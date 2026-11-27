@@ -2,6 +2,7 @@
 //! tools and the three drivers, and what the drivers share.
 
 pub mod normalize;
+pub mod pg_values;
 pub mod rows;
 
 use std::sync::Arc;
