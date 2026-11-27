@@ -4,17 +4,22 @@
 pub mod help;
 pub mod keychain;
 pub mod logger;
+pub mod probe;
 pub mod prompt;
 pub mod style;
 
 use std::ffi::OsString;
 
+use anyhow::Result;
 use clap::{Arg, ArgAction, ArgMatches, ColorChoice, Command};
 
 use self::keychain::MacKeychain;
 use self::logger::Console;
+use self::probe::{LiveProber, probe_connection, report_probe};
 use self::prompt::Prompter;
 use self::style::{Style, help_width, stderr_is_tty, stdout_is_tty};
+use crate::config::load_config_from_env;
+use crate::connection::Connection;
 use crate::errors::error_message;
 
 /// What a launch of db-mcp is for.
@@ -185,15 +190,39 @@ pub fn run(args: Vec<OsString>) -> i32 {
         }
         ["keychain", HELP] => help_command(&mut console, &["keychain"], operands(path[1].1)),
         ["serve"] => serve_command(&mut console),
-        [
-            "keychain",
-            action @ ("add" | "update" | "list" | "rename" | "delete"),
-        ] => keychain_command(&mut console, action, path[1].1),
-        _ => {
-            console.error(&format!(
-                "db-mcp {} is not available in this build yet",
-                names.join(" ")
-            ));
+        ["test"] => {
+            let result = test_environment(&mut console);
+            exit_code(&mut console, result)
+        }
+        ["keychain", action] => keychain_command(&mut console, action, path[1].1),
+        _ => unreachable!("clap matches only the registered commands"),
+    }
+}
+
+/// `test`: probes the connection the DB_* variables in the environment
+/// describe, so a project's .mcp.json can be debugged directly. `Ok(false)`
+/// means the probe failed.
+fn test_environment(console: &mut Console) -> Result<bool> {
+    let conn = Connection::new(load_config_from_env()?);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        let dsn = conn.resolve_dsn().await?;
+        anyhow::Ok(probe_connection(conn.cfg(), &dsn).await)
+    })?;
+    report_probe(console, &result);
+    Ok(result.ok)
+}
+
+/// 0 when a command succeeded; 1 when its connection test failed, or when
+/// it failed, printing the error on one line.
+fn exit_code(console: &mut Console, result: Result<bool>) -> i32 {
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(e) => {
+            console.error(&error_message(&e));
             1
         }
     }
@@ -212,29 +241,48 @@ fn serve_command(console: &mut Console) -> i32 {
 }
 
 /// Runs `keychain <action>` on the login Keychain, reading answers from
-/// stdin. An error is printed on one line and exits 1.
+/// stdin. A failed connection test exits 1; an error is printed on one line
+/// and exits 1.
 fn keychain_command(console: &mut Console, action: &str, args: &ArgMatches) -> i32 {
     let store = MacKeychain;
+    let prober = LiveProber;
     let mut prompter = Prompter::stdin();
+    let p = &mut prompter;
     let arg = |id: &str| args.get_one::<String>(id).map(String::as_str);
+    let ran = |result: Result<()>| result.map(|()| true);
     let result = match action {
-        "add" => keychain::store_connection(&store, &mut prompter, console, arg("name"), false),
-        "update" => keychain::store_connection(&store, &mut prompter, console, arg("name"), true),
+        "add" => ran(keychain::store_connection(
+            &store,
+            &prober,
+            p,
+            console,
+            arg("name"),
+            false,
+        )),
+        "update" => ran(keychain::store_connection(
+            &store,
+            &prober,
+            p,
+            console,
+            arg("name"),
+            true,
+        )),
         "list" => {
             keychain::list_stored(&store, console);
-            Ok(())
+            Ok(true)
         }
-        "rename" => keychain::rename_stored(&store, &mut prompter, console, arg("old"), arg("new")),
-        "delete" => keychain::delete_stored(&store, &mut prompter, console, arg("name")),
-        _ => unreachable!("keychain_command is only called for the actions it runs"),
+        "rename" => ran(keychain::rename_stored(
+            &store,
+            p,
+            console,
+            arg("old"),
+            arg("new"),
+        )),
+        "test" => keychain::test_stored(&store, &prober, p, console, arg("name")),
+        "delete" => ran(keychain::delete_stored(&store, p, console, arg("name"))),
+        _ => unreachable!("clap matches only the registered keychain actions"),
     };
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            console.error(&error_message(&e));
-            1
-        }
-    }
+    exit_code(console, result)
 }
 
 /// The subcommands that were given, outermost first, with their matches.

@@ -1,14 +1,15 @@
 //! The `keychain` commands, the port of cli/keychain.ts: add, update,
-//! list, rename and delete stored connections. Each works on a
-//! [`SecretStore`], the login Keychain when run, so tests can use an
-//! in-memory one.
+//! list, rename, test and delete stored connections. Each works on a
+//! [`SecretStore`], the login Keychain when run, and connection tests go
+//! through a [`Prober`], so tests can use in-memory stand-ins.
 
 use anyhow::{Result, anyhow, bail};
 
 use super::logger::Console;
+use super::probe::{Prober, probe_config, report_probe};
 use super::prompt::Prompter;
 use crate::drivers::{DRIVER_CHOICES, SqlDriver, resolve_driver};
-use crate::dsn::{DsnFields, build_dsn};
+use crate::dsn::{DsnFields, build_dsn, driver_from_dsn};
 use crate::js::js_string_to_number;
 use crate::keychain::valid_conn_name;
 
@@ -49,11 +50,13 @@ impl SecretStore for MacKeychain {
     }
 }
 
-/// `keychain add` and `keychain update`: asks for every field, then stores
-/// the DSN. `preset` is the name given on the command line; without one,
-/// add asks for a name and update picks a stored connection.
+/// `keychain add` and `keychain update`: asks for every field, offers to
+/// test the connection, then stores the DSN. `preset` is the name given on
+/// the command line; without one, add asks for a name and update picks a
+/// stored connection.
 pub fn store_connection(
     store: &dyn SecretStore,
+    prober: &dyn Prober,
     p: &mut Prompter,
     c: &mut Console,
     preset: Option<&str>,
@@ -105,6 +108,17 @@ pub fn store_connection(
         oracle_sid,
     };
     let dsn = build_dsn(info.sql_driver, &fields)?;
+
+    // Catch bad credentials here rather than the next time an agent runs a
+    // query.
+    if p.yes_no(c, "Test this connection before storing?", true) {
+        let result = prober.probe(&probe_config(info), &dsn);
+        report_probe(c, &result);
+        if !result.ok && !p.yes_no(c, "Store it anyway?", false) {
+            c.warn("Nothing was stored.");
+            return Ok(());
+        }
+    }
 
     store.write(&name, &dsn)?;
     // Verify the readback without ever printing the secret.
@@ -186,6 +200,37 @@ pub fn delete_stored(
     store.delete(&target)?;
     c.success(&format!("Deleted db-mcp/{target}."));
     Ok(())
+}
+
+/// `keychain test [name]`: probes a stored connection, picking one when
+/// none is named. `Ok(false)` means the probe failed, which exits 1.
+pub fn test_stored(
+    store: &dyn SecretStore,
+    prober: &dyn Prober,
+    p: &mut Prompter,
+    c: &mut Console,
+    name: Option<&str>,
+) -> Result<bool> {
+    let target = match given(name) {
+        Some(name) => name.to_owned(),
+        None => pick_connection(store, p, c)?,
+    };
+    let Some(dsn) = store.read(&target) else {
+        bail!("no stored connection named \"{target}\" (list them with: db-mcp keychain list)");
+    };
+    // The stored DSN names its own driver in the URL scheme, so there is
+    // nothing to ask: postgres:// | sqlserver:// | oracle://.
+    let info = match driver_from_dsn(&dsn) {
+        Some(info) => info,
+        None => {
+            let driver = p.choice(c, "Database type", &DRIVER_CHOICES)?;
+            resolve_driver(&driver).ok_or_else(|| anyhow!("unknown driver"))?
+        }
+    };
+
+    let result = prober.probe(&probe_config(info), &dsn);
+    report_probe(c, &result);
+    Ok(result.ok)
 }
 
 /// A name given on the command line; an empty one counts as not given, as
@@ -320,20 +365,24 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::io::Cursor;
 
     use super::fake::FakeStore;
     use super::*;
     use crate::cli::logger::SharedBuf;
+    use crate::cli::probe::{ProbeResult, safe_target};
     use crate::cli::style::Style;
+    use crate::config::ResolvedConfig;
 
     /// What a command printed and how it ended.
-    struct Run {
-        result: Result<()>,
+    struct Run<T = ()> {
+        result: Result<T>,
         stdout: String,
+        stderr: String,
     }
 
-    impl Run {
+    impl<T> Run<T> {
         fn ok(self) -> String {
             if let Err(e) = self.result {
                 panic!("failed with {e:#}; stdout so far: {:?}", self.stdout);
@@ -343,34 +392,113 @@ mod tests {
 
         fn err(self) -> (String, String) {
             match self.result {
-                Ok(()) => panic!("succeeded; stdout: {:?}", self.stdout),
+                Ok(_) => panic!("succeeded; stdout: {:?}", self.stdout),
                 Err(e) => (e.to_string(), self.stdout),
             }
         }
     }
 
     /// Runs a command with `answers` piped in. Errors are returned, not
-    /// printed, so nothing may reach stderr.
-    fn run(answers: &str, command: impl FnOnce(&mut Prompter, &mut Console) -> Result<()>) -> Run {
+    /// printed, so only a failed connection test reaches stderr.
+    fn run_any<T>(
+        answers: &str,
+        command: impl FnOnce(&mut Prompter, &mut Console) -> Result<T>,
+    ) -> Run<T> {
         let out = SharedBuf::default();
         let err = SharedBuf::default();
         let mut console = Console::new(Box::new(out.clone()), Box::new(err.clone()), Style::PLAIN);
         let mut prompter = Prompter::new(Box::new(Cursor::new(answers.as_bytes().to_vec())), false);
         let result = command(&mut prompter, &mut console);
-        assert_eq!(err.contents(), "", "nothing goes to stderr");
         Run {
             result,
             stdout: out.contents(),
+            stderr: err.contents(),
         }
     }
 
+    /// [`run_any`] for a command that must print nothing to stderr.
+    fn run(answers: &str, command: impl FnOnce(&mut Prompter, &mut Console) -> Result<()>) -> Run {
+        let run = run_any(answers, command);
+        assert_eq!(run.stderr, "", "nothing goes to stderr");
+        run
+    }
+
+    /// A connection test with a canned outcome that records what it was
+    /// asked to probe. It reports the driver and target as
+    /// probe_connection does.
+    struct FakeProber {
+        ok: bool,
+        version: Option<&'static str>,
+        error: Option<&'static str>,
+        elapsed_ms: u128,
+        /// (driver display name, DSN) of every probe, in order.
+        calls: RefCell<Vec<(String, String)>>,
+    }
+
+    impl FakeProber {
+        fn connecting() -> Self {
+            FakeProber {
+                ok: true,
+                version: Some("PostgreSQL 16.4"),
+                error: None,
+                elapsed_ms: 7,
+                calls: RefCell::default(),
+            }
+        }
+
+        /// Fails as the TypeScript build's probe of 127.0.0.1:1 did.
+        fn refused() -> Self {
+            FakeProber {
+                ok: false,
+                version: None,
+                error: Some("connect ECONNREFUSED 127.0.0.1:1"),
+                elapsed_ms: 2,
+                calls: RefCell::default(),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, String)> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    impl Prober for FakeProber {
+        fn probe(&self, cfg: &ResolvedConfig, dsn: &str) -> ProbeResult {
+            self.calls
+                .borrow_mut()
+                .push((cfg.display_name.to_owned(), dsn.to_owned()));
+            ProbeResult {
+                ok: self.ok,
+                driver: cfg.display_name.to_owned(),
+                target: safe_target(cfg.sql_driver, dsn),
+                version: self.version.map(str::to_owned),
+                elapsed_ms: self.elapsed_ms,
+                error: self.error.map(str::to_owned),
+            }
+        }
+    }
+
+    /// Adds with answers that decline the connection test, so nothing is
+    /// probed.
     fn add(store: &FakeStore, preset: Option<&str>, answers: &str) -> Run {
-        run(answers, |p, c| store_connection(store, p, c, preset, false))
+        let prober = FakeProber::connecting();
+        let run = run(answers, |p, c| {
+            store_connection(store, &prober, p, c, preset, false)
+        });
+        assert_eq!(prober.calls(), [], "no connection test");
+        run
     }
 
     fn update(store: &FakeStore, preset: Option<&str>, answers: &str) -> Run {
-        run(answers, |p, c| store_connection(store, p, c, preset, true))
+        let prober = FakeProber::connecting();
+        let run = run(answers, |p, c| {
+            store_connection(store, &prober, p, c, preset, true)
+        });
+        assert_eq!(prober.calls(), [], "no connection test");
+        run
     }
+
+    const TEST_LABEL: &str = "  ? Test this connection before storing? (Y/n) ";
 
     fn writes(store: &FakeStore) -> Vec<(String, String)> {
         store.writes.borrow().clone()
@@ -393,16 +521,15 @@ mod tests {
 
     // store_connection
 
-    /// The transcript prompt.ts and keychain.ts print for the same answers,
-    /// less the connection test that Task 9 adds.
+    /// The transcript prompt.ts and keychain.ts print for the same answers.
     #[test]
     fn add_asks_for_every_field_and_stores_the_dsn() {
         let store = FakeStore::default();
-        let out = add(&store, None, "zzz\npostgres\nh\n\nu\np w\nd\n\n").ok();
+        let out = add(&store, None, "zzz\npostgres\nh\n\nu\np w\nd\nn\n\n").ok();
         assert_eq!(writes(&store), [pair("zzz", "postgres://u:p%20w@h:5432/d")]);
         assert_eq!(
             out,
-            "  ? Connection name (stored as db-mcp/<name>)   ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (5432)   ? User   ? Password \n  ? Database   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n\n  i Add this to the project's .mcp.json:\n  │ \"env\": {\n  │   \"DB_DRIVER\": \"postgres\",\n  │   \"DB_PERMISSIONS\": \"read\",\n  │   \"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/zzz -w\"\n  │ }\n"
+            "  ? Connection name (stored as db-mcp/<name>)   ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (5432)   ? User   ? Password \n  ? Database   ? Test this connection before storing? (Y/n)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n\n  i Add this to the project's .mcp.json:\n  │ \"env\": {\n  │   \"DB_DRIVER\": \"postgres\",\n  │   \"DB_PERMISSIONS\": \"read\",\n  │   \"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/zzz -w\"\n  │ }\n"
         );
     }
 
@@ -412,14 +539,14 @@ mod tests {
         let out = add(
             &store,
             Some("ora"),
-            "Oracle\nh\n\nu\np@w\nSVC\nread,update\n",
+            "Oracle\nh\n\nu\np@w\nSVC\nn\nread,update\n",
         )
         .ok();
         assert_eq!(writes(&store), [pair("ora", "oracle://u:p@w@h:1521/SVC")]);
         assert_eq!(
             out,
             format!(
-                "  ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (1521)   ? User   ? Password \n  ? Oracle service name (leave blank to connect by SID)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/ora in the login Keychain.\n{}",
+                "  ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (1521)   ? User   ? Password \n  ? Oracle service name (leave blank to connect by SID)   ? Test this connection before storing? (Y/n)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/ora in the login Keychain.\n{}",
                 snippet("oracle", "read,update", "ora")
             )
         );
@@ -428,14 +555,14 @@ mod tests {
     #[test]
     fn add_connects_to_an_oracle_sid_when_there_is_no_service() {
         let store = FakeStore::default();
-        let out = add(&store, Some("ora"), "oracle\nh\n1522\nu\npw\n\nORCL\n\n").ok();
+        let out = add(&store, Some("ora"), "oracle\nh\n1522\nu\npw\n\nORCL\nn\n\n").ok();
         assert_eq!(
             writes(&store),
             [pair("ora", "oracle://u:pw@h:1522/?SID=ORCL")]
         );
         assert!(
             out.contains(
-                "  ? Oracle service name (leave blank to connect by SID)   ? Oracle SID   ? Permissions"
+                "  ? Oracle service name (leave blank to connect by SID)   ? Oracle SID   ? Test this connection before storing? (Y/n)   ? Permissions"
             ),
             "{out}"
         );
@@ -444,7 +571,7 @@ mod tests {
     #[test]
     fn add_builds_a_sqlserver_dsn() {
         let store = FakeStore::default();
-        add(&store, Some("ms"), "sqlserver\nh\n\nsa\nx;y\nmy db\n\n").ok();
+        add(&store, Some("ms"), "sqlserver\nh\n\nsa\nx;y\nmy db\nn\n\n").ok();
         assert_eq!(
             writes(&store),
             [pair("ms", "sqlserver://sa:x;y@h:1433?database=my+db")]
@@ -454,7 +581,7 @@ mod tests {
     #[test]
     fn an_empty_preset_name_is_asked_for() {
         let store = FakeStore::default();
-        let out = add(&store, Some(""), "zzz\npostgres\nh\n\nu\np\nd\n\n").ok();
+        let out = add(&store, Some(""), "zzz\npostgres\nh\n\nu\np\nd\nn\n\n").ok();
         assert!(out.starts_with(NAME_LABEL), "{out}");
         assert_eq!(writes(&store), [pair("zzz", "postgres://u:p@h:5432/d")]);
     }
@@ -501,7 +628,7 @@ mod tests {
     #[test]
     fn update_picks_a_stored_connection_by_number() {
         let store = FakeStore::with(&[("a", "old a"), ("b", "old b")]);
-        let out = update(&store, None, "2\npostgres\nh\n\nu\np\nd\nread,delete\n").ok();
+        let out = update(&store, None, "2\npostgres\nh\n\nu\np\nd\nn\nread,delete\n").ok();
         assert_eq!(writes(&store), [pair("b", "postgres://u:p@h:5432/d")]);
         assert!(
             out.starts_with(&format!("{PICKER_AB}  ? Database type")),
@@ -519,7 +646,7 @@ mod tests {
     #[test]
     fn update_picks_a_stored_connection_by_name() {
         let store = FakeStore::with(&[("a", "old a"), ("b", "old b")]);
-        update(&store, None, "a\nsqlserver\nh\n\nu\np\nd\n\n").ok();
+        update(&store, None, "a\nsqlserver\nh\n\nu\np\nd\nn\n\n").ok();
         assert_eq!(
             writes(&store),
             [pair("a", "sqlserver://u:p@h:1433?database=d")]
@@ -529,7 +656,7 @@ mod tests {
     #[test]
     fn update_of_a_preset_name_skips_the_picker() {
         let store = FakeStore::with(&[("a", "old a")]);
-        let out = update(&store, Some("a"), "postgres\nh\n\nu\np\nd\n\n").ok();
+        let out = update(&store, Some("a"), "postgres\nh\n\nu\np\nd\nn\n\n").ok();
         assert!(out.starts_with("  ? Database type"), "{out}");
         assert_eq!(writes(&store), [pair("a", "postgres://u:p@h:5432/d")]);
     }
@@ -541,7 +668,7 @@ mod tests {
             update(
                 &store,
                 None,
-                &format!("{answer}\npostgres\nh\n\nu\np\nd\n\n"),
+                &format!("{answer}\npostgres\nh\n\nu\np\nd\nn\n\n"),
             )
             .ok();
             assert_eq!(writes(&store)[0].0, "a", "{answer:?}");
@@ -591,13 +718,20 @@ mod tests {
 
     #[test]
     fn a_readback_that_differs_is_reported() {
-        let out = run("postgres\nh\n\nu\np\nd\n\n", |p, c| {
-            store_connection(&Forgetful, p, c, Some("zzz"), false)
+        let out = run("postgres\nh\n\nu\np\nd\nn\n\n", |p, c| {
+            store_connection(
+                &Forgetful,
+                &FakeProber::connecting(),
+                p,
+                c,
+                Some("zzz"),
+                false,
+            )
         })
         .ok();
         assert!(
             out.contains(
-                "  ? Password \n  ? Database   ! stored, but readback verification failed\n  ? Permissions"
+                "  ? Password \n  ? Database   ? Test this connection before storing? (Y/n)   ! stored, but readback verification failed\n  ? Permissions"
             ),
             "{out}"
         );
@@ -605,6 +739,113 @@ mod tests {
             out.contains("  ✔ Stored db-mcp/zzz in the login Keychain.\n"),
             "{out}"
         );
+    }
+
+    // The connection test before storing
+
+    /// The answers that reach the connection test for db-mcp/zzz at
+    /// 127.0.0.1:1, as the TypeScript build was run, less the test's answer.
+    const TO_THE_TEST: &str = "postgres\n127.0.0.1\n1\nu\np\nd\n";
+    const UP_TO_THE_TEST: &str = "  ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (5432)   ? User   ? Password \n  ? Database   ? Test this connection before storing? (Y/n) ";
+    const TESTED_DSN: &str = "postgres://u:p@127.0.0.1:1/d";
+    const REFUSED: &str = "  ✘ Could not connect to postgres 127.0.0.1:1/d (2ms)\n";
+
+    fn add_tested(prober: &FakeProber, store: &FakeStore, answers: &str) -> Run {
+        run_any(answers, |p, c| {
+            store_connection(store, prober, p, c, Some("zzz"), false)
+        })
+    }
+
+    #[test]
+    fn a_connection_that_tests_ok_is_stored() {
+        for answer in ["\n", "y\n", "Yes\n"] {
+            let store = FakeStore::default();
+            let prober = FakeProber::connecting();
+            let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}{answer}\n"));
+            assert_eq!(run.stderr, "", "{answer:?}");
+            assert_eq!(
+                run.ok(),
+                format!(
+                    "{UP_TO_THE_TEST}  ✔ Connected to postgres 127.0.0.1:1/d in 7ms\n  PostgreSQL 16.4\n  ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n{}",
+                    snippet("postgres", "read", "zzz")
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(prober.calls(), [pair("postgres", TESTED_DSN)], "{answer:?}");
+            assert_eq!(writes(&store), [pair("zzz", TESTED_DSN)], "{answer:?}");
+        }
+    }
+
+    /// The TypeScript build printed exactly this for the same answers.
+    #[test]
+    fn a_connection_that_fails_its_test_is_not_stored_unless_asked() {
+        for answer in ["n\n", "\n", "x\n", ""] {
+            let store = FakeStore::default();
+            let prober = FakeProber::refused();
+            let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}\n{answer}"));
+            assert_eq!(run.stderr, REFUSED, "{answer:?}");
+            assert_eq!(
+                run.ok(),
+                format!(
+                    "{UP_TO_THE_TEST}  connect ECONNREFUSED 127.0.0.1:1\n  ? Store it anyway? (y/N)   ! Nothing was stored.\n"
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(prober.calls(), [pair("postgres", TESTED_DSN)], "{answer:?}");
+            assert!(writes(&store).is_empty(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_fails_its_test_is_stored_when_asked() {
+        let store = FakeStore::default();
+        let prober = FakeProber::refused();
+        let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}\ny\nread,update\n"));
+        assert_eq!(run.stderr, REFUSED);
+        assert_eq!(
+            run.ok(),
+            format!(
+                "{UP_TO_THE_TEST}  connect ECONNREFUSED 127.0.0.1:1\n  ? Store it anyway? (y/N)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n{}",
+                snippet("postgres", "read,update", "zzz")
+            )
+        );
+        assert_eq!(writes(&store), [pair("zzz", TESTED_DSN)]);
+    }
+
+    #[test]
+    fn a_declined_test_stores_without_probing() {
+        for answer in ["n\n", "NO\n", "maybe\n"] {
+            let store = FakeStore::default();
+            let prober = FakeProber::refused();
+            let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}{answer}\n"));
+            assert_eq!(run.stderr, "", "{answer:?}");
+            assert!(
+                run.ok()
+                    .starts_with(&format!("{UP_TO_THE_TEST}  ? Permissions")),
+                "{answer:?}"
+            );
+            assert_eq!(prober.calls(), [], "{answer:?}");
+            assert_eq!(writes(&store), [pair("zzz", TESTED_DSN)], "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn an_update_is_tested_with_the_driver_chosen() {
+        let store = FakeStore::with(&[("a", "old a")]);
+        let prober = FakeProber::connecting();
+        let run = run_any("oracle\nh\n\nu\np\n\nXE\n\n\n", |p, c| {
+            store_connection(&store, &prober, p, c, Some("a"), true)
+        });
+        let out = run.ok();
+        assert!(
+            out.contains(&format!(
+                "  ? Oracle SID {TEST_LABEL}  ✔ Connected to oracle h:1521/SID=XE in 7ms\n"
+            )),
+            "{out}"
+        );
+        let dsn = "oracle://u:p@h:1521/?SID=XE";
+        assert_eq!(prober.calls(), [pair("oracle", dsn)]);
+        assert_eq!(writes(&store), [pair("a", dsn)]);
     }
 
     // list_stored
@@ -711,5 +952,117 @@ mod tests {
         assert_eq!(err, "no stored connection named \"zzz\"");
         assert_eq!(out, "");
         assert_eq!(store.items(), [pair("a", "dsn a")]);
+    }
+
+    // test_stored
+
+    fn tested(
+        store: &FakeStore,
+        prober: &FakeProber,
+        name: Option<&str>,
+        answers: &str,
+    ) -> Run<bool> {
+        run_any(answers, |p, c| test_stored(store, prober, p, c, name))
+    }
+
+    #[test]
+    fn test_refuses_a_name_that_is_not_stored() {
+        let store = FakeStore::with(&[("a", "postgres://h/d")]);
+        let prober = FakeProber::connecting();
+        let run = tested(&store, &prober, Some("zzz"), "");
+        assert_eq!(run.stderr, "");
+        assert_eq!(
+            run.err(),
+            (
+                "no stored connection named \"zzz\" (list them with: db-mcp keychain list)"
+                    .to_owned(),
+                String::new()
+            )
+        );
+        assert_eq!(prober.calls(), []);
+    }
+
+    #[test]
+    fn test_takes_the_driver_from_the_dsn_scheme() {
+        let cases = [
+            (
+                "ms",
+                "sqlserver://sa:x@h:1433?database=d",
+                "sqlserver",
+                "h:1433/d",
+            ),
+            ("pg", "postgresql://u:p@h/d", "postgres", "h/d"),
+            (
+                "ora",
+                "oracle://u:p@h:1521/?SID=XE",
+                "oracle",
+                "h:1521/SID=XE",
+            ),
+        ];
+        for (name, dsn, driver, target) in cases {
+            let store = FakeStore::with(&[(name, dsn)]);
+            let prober = FakeProber::connecting();
+            let run = tested(&store, &prober, Some(name), "");
+            assert_eq!(run.stderr, "", "{name}");
+            assert_eq!(
+                run.stdout,
+                format!("  ✔ Connected to {driver} {target} in 7ms\n  PostgreSQL 16.4\n"),
+                "{name}"
+            );
+            assert!(run.result.unwrap(), "{name}");
+            assert_eq!(prober.calls(), [pair(driver, dsn)], "{name}");
+        }
+    }
+
+    #[test]
+    fn test_asks_for_the_database_type_of_an_unknown_scheme() {
+        let dsn = "mysql://u:p@h:3306/d";
+        let store = FakeStore::with(&[("x", dsn)]);
+        let prober = FakeProber::connecting();
+        let run = tested(&store, &prober, Some("x"), "mysql\nOracle\n");
+        assert_eq!(
+            run.stdout,
+            "  ? Database type (postgres/sqlserver/oracle)     please enter one of: postgres, sqlserver, oracle\n  ? Database type (postgres/sqlserver/oracle)   ✔ Connected to oracle h:3306/d in 7ms\n  PostgreSQL 16.4\n"
+        );
+        assert!(run.result.unwrap());
+        assert_eq!(prober.calls(), [pair("oracle", dsn)]);
+
+        let (err, _) = tested(&store, &FakeProber::connecting(), Some("x"), "").err();
+        assert_eq!(err, "input ended before every question was answered");
+    }
+
+    #[test]
+    fn test_returns_false_when_the_probe_fails() {
+        let store = FakeStore::with(&[("zzz", TESTED_DSN)]);
+        let prober = FakeProber::refused();
+        let run = tested(&store, &prober, Some("zzz"), "");
+        assert_eq!(run.stderr, REFUSED);
+        assert_eq!(run.stdout, "  connect ECONNREFUSED 127.0.0.1:1\n");
+        assert!(!run.result.unwrap());
+    }
+
+    #[test]
+    fn test_picks_a_connection_when_none_is_named() {
+        let store = FakeStore::with(&[("a", "postgres://h/a"), ("b", "postgres://h/b")]);
+        for name in [None, Some("")] {
+            let prober = FakeProber::connecting();
+            let run = tested(&store, &prober, name, "2\n");
+            assert_eq!(
+                run.stdout,
+                format!("{PICKER_AB}  ✔ Connected to postgres h/b in 7ms\n  PostgreSQL 16.4\n"),
+                "{name:?}"
+            );
+            assert_eq!(
+                prober.calls(),
+                [pair("postgres", "postgres://h/b")],
+                "{name:?}"
+            );
+        }
+        let (err, out) = tested(&FakeStore::default(), &FakeProber::connecting(), None, "").err();
+        assert_eq!(
+            err,
+            "no db-mcp connections stored yet (add one with: db-mcp keychain add)"
+        );
+        assert_eq!(out, "");
     }
 }

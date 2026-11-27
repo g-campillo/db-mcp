@@ -206,23 +206,79 @@ fn help_for_an_unknown_command_is_a_usage_error() {
     }
 }
 
+/// Runs db-mcp with `args`, the variables `env` added to HOME and PATH,
+/// and stdin from /dev/null.
+fn run_env(args: &[&str], env: &[(&str, &str)]) -> Outcome {
+    let output = db_mcp(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .expect("db-mcp runs");
+    outcome(output)
+}
+
 #[test]
-fn commands_not_yet_ported_fail_with_a_stub_error() {
-    let cases: [&[&str]; 3] = [&["test"], &["keychain", "test"], &["keychain", "test", "x"]];
-    for args in cases {
-        let out = run(args);
-        let command: Vec<&str> = args.iter().copied().take_while(|a| *a != "x").collect();
-        assert_eq!(out.code, 1, "{args:?}");
-        assert_eq!(out.stdout, "", "{args:?}");
-        assert_eq!(
-            out.stderr,
-            format!(
-                "{BANNER}  ✘ db-mcp {} is not available in this build yet\n",
-                command.join(" ")
-            ),
-            "{args:?}"
-        );
+fn test_reports_a_connection_that_fails_and_exits_1() {
+    let env = [
+        ("DB_DRIVER", "postgres"),
+        ("DB_HOST", "127.0.0.1"),
+        ("DB_PORT", "1"),
+        ("DB_USER", "u"),
+        ("DB_NAME", "d"),
+        ("DB_AUDIT_DISABLED", "true"),
+    ];
+    let out = run_env(&["test"], &env);
+    assert_eq!(out.code, 1);
+    let failure = format!("{BANNER}  ✘ Could not connect to postgres 127.0.0.1:1/d (");
+    assert!(out.stderr.starts_with(&failure), "{}", out.stderr);
+    assert!(out.stderr.ends_with("ms)\n"), "{}", out.stderr);
+    // The reason, on one line of its own.
+    let reason = out
+        .stdout
+        .strip_prefix("  ")
+        .and_then(|s| s.strip_suffix('\n'))
+        .unwrap_or_else(|| panic!("{:?}", out.stdout));
+    assert!(!reason.is_empty() && !reason.contains('\n'), "{reason:?}");
+}
+
+#[test]
+fn test_reports_a_configuration_error_and_exits_1() {
+    let cases: [(&[(&str, &str)], &str); 3] = [
+        (&[], NO_DATABASE),
+        (
+            &[("DB_DRIVER", "postgres")],
+            "host is required (set DB_HOST, or use DB_DSN_CMD)",
+        ),
+        (
+            &[
+                ("DB_DRIVER", "postgres"),
+                ("DB_DSN_CMD", "echo oops >&2; exit 3"),
+            ],
+            "dsn_cmd for default: Command failed: /bin/sh -c echo oops >&2; exit 3\noops\n: oops",
+        ),
+    ];
+    for (env, message) in cases {
+        let mut env = env.to_vec();
+        env.push(("DB_AUDIT_DISABLED", "true"));
+        let out = run_env(&["test"], &env);
+        assert_eq!(out.code, 1, "{env:?}");
+        assert_eq!(out.stdout, "", "{env:?}");
+        assert_eq!(out.stderr, format!("{BANNER}  ✘ {message}\n"), "{env:?}");
     }
+}
+
+/// It only reads the Keychain.
+#[test]
+fn keychain_test_refuses_a_name_that_is_not_stored() {
+    let out = run(&["keychain", "test", "zzz-nonexistent"]);
+    assert_eq!(out.code, 1);
+    assert_eq!(out.stdout, "");
+    assert_eq!(
+        out.stderr,
+        format!(
+            "{BANNER}  ✘ no stored connection named \"zzz-nonexistent\" (list them with: db-mcp keychain list)\n"
+        )
+    );
 }
 
 const INVALID_NAME: &str = "invalid name: use letters, digits, dot, dash or underscore only";
