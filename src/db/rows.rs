@@ -1,7 +1,7 @@
-//! Accumulates rows under the connection's caps: src/db/rows.ts. Adapters
-//! differ in how they stop pulling rows, but all share this accounting, so
-//! the row limit, the byte limit and the truncation markers behave
-//! identically across the three drivers.
+//! Accumulates rows under the connection's caps, the port of the TypeScript
+//! build's src/db/rows.ts. Adapters differ in how they stop pulling rows, but
+//! all share this accounting, so the row limit, the byte limit and the
+//! truncation markers behave identically across the three drivers.
 
 use serde_json::Value;
 

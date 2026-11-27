@@ -1,5 +1,5 @@
 //! Serves MCP over stdio for the one database this process is configured
-//! for: src/server.ts.
+//! for, the port of the TypeScript build's src/server.ts.
 //!
 //! Stdout carries the JSON-RPC stream, so nothing here may write to it. All
 //! diagnostics go to stderr.

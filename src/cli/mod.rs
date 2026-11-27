@@ -51,10 +51,10 @@ const HELP_ABOUT: &str = "display help for command";
 /// Printed after an argument error, as commander's showHelpAfterError did.
 const ERROR_HINT: &str = "(run 'db-mcp' with no arguments for the full command list)";
 
-/// The registered command tree, the commands and descriptions of
-/// src/cli/index.ts. Help and version are plain flags, and `help` a plain
-/// subcommand, so that [`run`] decides what they print and where, as
-/// commander did.
+/// The registered command tree, the commands and descriptions of the
+/// TypeScript build's src/cli/index.ts. Help and version are plain flags,
+/// and `help` a plain subcommand, so that [`run`] decides what they print
+/// and where, as commander did.
 pub fn command() -> Command {
     let keychain = subcommand(
         "keychain",

@@ -1,6 +1,7 @@
-//! The five MCP tools for the one connection this process serves:
-//! src/tools.ts. There is no connection parameter and no way to reach any
-//! other database: the project's .mcp.json defines exactly this one.
+//! The five MCP tools for the one connection this process serves, the port
+//! of the TypeScript build's src/tools.ts. There is no connection parameter
+//! and no way to reach any other database: the project's .mcp.json defines
+//! exactly this one.
 
 use std::sync::Arc;
 use std::time::Instant;

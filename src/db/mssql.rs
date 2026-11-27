@@ -1,10 +1,10 @@
-//! SQL Server through tiberius: src/db/mssql.ts. A read streams its rows and
-//! the request is cancelled (a TDS Attention) the moment a cap is reached,
-//! so the row limit bounds what is fetched rather than only what is
-//! returned. Values are converted as tedious 20 converted them under
-//! node-mssql's defaults (useUTC), and a request that sees no response
-//! within the query timeout is cancelled on the server, as tedious's
-//! requestTimeout cancelled it.
+//! SQL Server through tiberius, the port of the TypeScript build's
+//! src/db/mssql.ts. A read streams its rows and the request is cancelled (a
+//! TDS Attention) the moment a cap is reached, so the row limit bounds what
+//! is fetched rather than only what is returned. Values are converted as
+//! tedious 20 converted them under node-mssql's defaults (useUTC), and a
+//! request that sees no response within the query timeout is cancelled on
+//! the server, as tedious's requestTimeout cancelled it.
 
 use std::future::Future;
 use std::io;
@@ -887,7 +887,7 @@ impl<S: futures_util::io::AsyncWrite + Unpin> futures_util::io::AsyncWrite for O
     }
 }
 
-// --- catalog SQL, as mssql.ts writes it -------------------------------------
+// --- catalog SQL, as mssql.ts wrote it --------------------------------------
 
 /// One catalog query: the section it fills, its SQL and its parameters.
 #[derive(Debug, PartialEq)]

@@ -1,6 +1,7 @@
 //! Coerces driver values into JSON, capping oversized cells so one CLOB
-//! cannot blow up a whole response: src/db/normalize.ts, plus how
-//! JSON.stringify wrote the driver values that normalize left alone.
+//! cannot blow up a whole response: the port of the TypeScript build's
+//! src/db/normalize.ts, plus how JSON.stringify wrote the driver values that
+//! normalize left alone.
 
 use chrono::{
     DateTime, Datelike, MappedLocalTime, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike, Utc,

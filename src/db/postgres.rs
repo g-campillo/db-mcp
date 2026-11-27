@@ -1,9 +1,9 @@
-//! PostgreSQL through tokio-postgres: src/db/postgres.ts. A read runs as a
-//! portal inside a transaction and fetches one row past the row cap, so the
-//! cap bounds what is fetched, not just what is returned: an agent running
-//! `SELECT *` on a large table never materialises it. The server's
-//! statement_timeout stops a runaway statement in the engine rather than
-//! merely abandoning it.
+//! PostgreSQL through tokio-postgres, the port of the TypeScript build's
+//! src/db/postgres.ts. A read runs as a portal inside a transaction and
+//! fetches one row past the row cap, so the cap bounds what is fetched, not
+//! just what is returned: an agent running `SELECT *` on a large table never
+//! materialises it. The server's statement_timeout stops a runaway statement
+//! in the engine rather than merely abandoning it.
 
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -427,7 +427,7 @@ impl<'a> FromSql<'a> for PgCell {
     }
 }
 
-// --- catalog SQL, as postgres.ts writes it -------------------------------
+// --- catalog SQL, as postgres.ts wrote it --------------------------------
 
 /// One catalog query: the section it fills, its SQL and its parameters.
 #[derive(Debug, PartialEq)]

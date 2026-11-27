@@ -1,6 +1,6 @@
 //! The one configured connection, opened lazily so a database that happens
 //! to be down never blocks startup, only the first tool call that needs it:
-//! src/connection.ts.
+//! the port of the TypeScript build's src/connection.ts.
 
 use std::io;
 use std::process::Stdio;

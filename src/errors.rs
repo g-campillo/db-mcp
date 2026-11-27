@@ -1,4 +1,5 @@
-//! Turns an error into a message worth showing: src/errors.ts.
+//! Turns an error into a message worth showing, the port of the TypeScript
+//! build's src/errors.ts.
 
 /// The message worth showing for an error, never empty: the error's own
 /// message; if that is empty, the distinct non-empty messages of its causes

@@ -521,7 +521,7 @@ mod tests {
 
     // store_connection
 
-    /// The transcript prompt.ts and keychain.ts print for the same answers.
+    /// The transcript prompt.ts and keychain.ts printed for the same answers.
     #[test]
     fn add_asks_for_every_field_and_stores_the_dsn() {
         let store = FakeStore::default();

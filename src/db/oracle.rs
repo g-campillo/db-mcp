@@ -1,7 +1,8 @@
-//! Oracle through the oracledb crate in Thin mode: src/db/oracle.ts. Pure
-//! Rust, no Oracle Instant Client, as node-oracledb's Thin mode was pure
-//! JavaScript; connections go by host and port with a service name or SID,
-//! and wallets and TNS aliases are not supported, as before.
+//! Oracle through the oracledb crate in Thin mode, the port of the
+//! TypeScript build's src/db/oracle.ts. Pure Rust, no Oracle Instant Client,
+//! as node-oracledb's Thin mode was pure JavaScript; connections go by host
+//! and port with a service name or SID, and wallets and TNS aliases are not
+//! supported, as before.
 //!
 //! The crate's API is synchronous, so every call into it runs on tokio's
 //! blocking pool. A read fetches at most one row past the row cap, as
@@ -509,7 +510,7 @@ fn connect_error(err: oracledb::Error) -> anyhow::Error {
     ))
 }
 
-// --- catalog SQL, as oracle.ts writes it ------------------------------------
+// --- catalog SQL, as oracle.ts wrote it -------------------------------------
 
 /// One catalog query: the section it fills, its SQL and its parameters.
 #[derive(Debug, PartialEq)]
