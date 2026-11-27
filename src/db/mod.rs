@@ -1,6 +1,7 @@
 //! The database core: the result every tool returns, the seam between the
 //! tools and the three drivers, and what the drivers share.
 
+pub mod mssql;
 pub mod normalize;
 pub mod pg_values;
 pub mod pool;
@@ -88,7 +89,8 @@ pub async fn open_adapter(cfg: &ResolvedConfig, dsn: &str) -> Result<Arc<dyn DbA
         SqlDriver::Pgx => Ok(Arc::new(
             postgres::PostgresAdapter::open(cfg.clone(), dsn).await?,
         )),
-        SqlDriver::SqlServer | SqlDriver::Oracle => Err(anyhow!(
+        SqlDriver::SqlServer => Ok(Arc::new(mssql::MssqlAdapter::open(cfg.clone(), dsn).await?)),
+        SqlDriver::Oracle => Err(anyhow!(
             "{} support is not available in this build yet",
             cfg.display_name
         )),
@@ -154,17 +156,26 @@ mod tests {
     }
 
     #[test]
-    fn open_adapter_is_not_available_for_sql_server_or_oracle_yet() {
-        let cases = [("mssql", "sqlserver"), ("oracle", "oracle")];
-        for (driver, display_name) in cases {
-            let cfg = cfg_for(driver, "x://h/db");
-            let Err(err) = ready(open_adapter(&cfg, "x://h/db")) else {
-                panic!("{driver} opened");
-            };
-            assert_eq!(
-                err.to_string(),
-                format!("{display_name} support is not available in this build yet")
-            );
-        }
+    fn open_adapter_hands_sql_server_the_dsn() {
+        // The DSN is read before any connection is made.
+        let Err(err) = ready(open_adapter(&cfg_for("mssql", "x://h/db"), "not a url")) else {
+            panic!("sql server opened");
+        };
+        assert_eq!(
+            err.to_string(),
+            "could not parse the connection string as a URL"
+        );
+    }
+
+    #[test]
+    fn open_adapter_is_not_available_for_oracle_yet() {
+        let cfg = cfg_for("oracle", "x://h/db");
+        let Err(err) = ready(open_adapter(&cfg, "x://h/db")) else {
+            panic!("oracle opened");
+        };
+        assert_eq!(
+            err.to_string(),
+            "oracle support is not available in this build yet"
+        );
     }
 }
