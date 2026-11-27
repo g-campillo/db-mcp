@@ -20,6 +20,7 @@ use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_postgres::types::{Kind, Type};
 
@@ -435,25 +436,82 @@ fn json_cell(parsed: Value, place: Place) -> Cell {
     }
 }
 
-/// JSON.parse, through [`from_parsed_json`].
+/// How deeply a json or jsonb value may nest its arrays and objects.
+/// JSON.parse has no limit, and the TypeScript's JSON.stringify ran out of
+/// stack past about 6,000 levels. Everything that walks a [`Value`]
+/// (clone, serialise, compare, drop) recurses once a level on its caller's
+/// stack, and the 2 MiB thread stack tokio and the test harness give holds
+/// about 900 levels of the deepest of those (cloning nested objects) in a
+/// debug build, so 512 leaves room.
+const MAX_JSON_DEPTH: usize = 512;
+
+/// The deepest nesting serde_json parses within its own recursion limit,
+/// on the caller's stack.
+const SERDE_JSON_DEPTH: usize = 127;
+
+/// The stack a deeper value is parsed on: parsing and from_parsed_json take
+/// up to about 3 KiB a level in a debug build. Only the pages used are
+/// committed.
+const DEEP_JSON_STACK: usize = 16 << 20;
+
+/// JSON.parse, through [`from_parsed_json`], for values nested at most
+/// [`MAX_JSON_DEPTH`] levels deep.
 fn parse_json(text: &[u8]) -> Result<Value> {
-    let parsed: Value = serde_json::from_slice(&serde_json_readable(text))
+    let (readable, depth) = serde_json_readable(text);
+    if depth > MAX_JSON_DEPTH {
+        bail!("a json value nested deeper than {MAX_JSON_DEPTH} levels");
+    }
+    if depth <= SERDE_JSON_DEPTH {
+        return parse_readable_json(&readable, false);
+    }
+    // serde_json and from_parsed_json recurse once a level: deeper values
+    // are parsed on a thread with a stack of their own, so a tokio worker's
+    // stack never holds them.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(DEEP_JSON_STACK)
+            .spawn_scoped(scope, || parse_readable_json(&readable, true))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+/// Parses text [`serde_json_readable`] rewrote, past serde_json's
+/// recursion limit when `unbounded`.
+fn parse_readable_json(text: &[u8], unbounded: bool) -> Result<Value> {
+    let mut deserializer = serde_json::Deserializer::from_slice(text);
+    if unbounded {
+        deserializer.disable_recursion_limit();
+    }
+    let parsed = Value::deserialize(&mut deserializer)
+        .and_then(|parsed| deserializer.end().map(|()| parsed))
         .map_err(|err| anyhow!("an invalid json value: {err}"))?;
     Ok(from_parsed_json(parsed))
 }
 
 /// `text` with the two things JSON.parse accepts and serde_json rejects
-/// rewritten. A number beyond the double range, which JSON.parse reads as
-/// +-Infinity and JSON.stringify writes as null, becomes `null`. A lone
-/// UTF-16 surrogate escape, which JSON.parse keeps in its string, becomes
-/// `\ufffd`: a Rust string cannot hold one. Only json can carry one:
-/// jsonb rejects an unpaired surrogate.
-fn serde_json_readable(text: &[u8]) -> Cow<'_, [u8]> {
+/// rewritten, and how deeply its arrays and objects nest. A number beyond
+/// the double range, which JSON.parse reads as +-Infinity and
+/// JSON.stringify writes as null, becomes `null`. A lone UTF-16 surrogate
+/// escape, which JSON.parse keeps in its string, becomes `\ufffd`: a Rust
+/// string cannot hold one. Only json can carry one: jsonb rejects an
+/// unpaired surrogate.
+fn serde_json_readable(text: &[u8]) -> (Cow<'_, [u8]>, usize) {
     let mut patches = Vec::new();
+    let (mut depth, mut max_depth) = (0usize, 0);
     let mut i = 0;
     while i < text.len() {
         match text[i] {
             b'"' => i = scan_string(text, i + 1, &mut patches),
+            b'[' | b'{' => {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+                i += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
             b'-' | b'0'..=b'9' => {
                 let start = i;
                 i += text[i..]
@@ -468,7 +526,7 @@ fn serde_json_readable(text: &[u8]) -> Cow<'_, [u8]> {
         }
     }
     if patches.is_empty() {
-        return Cow::Borrowed(text);
+        return (Cow::Borrowed(text), max_depth);
     }
     let mut out = Vec::with_capacity(text.len());
     let mut copied = 0;
@@ -478,7 +536,7 @@ fn serde_json_readable(text: &[u8]) -> Cow<'_, [u8]> {
         copied = range.end;
     }
     out.extend_from_slice(&text[copied..]);
-    Cow::Owned(out)
+    (Cow::Owned(out), max_depth)
 }
 
 /// Scans a JSON string from `i`, just past its opening quote, patching each
@@ -981,6 +1039,30 @@ mod tests {
         Some(s.as_bytes().to_vec())
     }
 
+    /// JSON text nesting `depth` arrays, or objects with the key "a", around
+    /// the number 1e400, as jsonb_out spaces it.
+    fn nested_json_text(depth: usize, objects: bool) -> String {
+        let (open, close) = if objects {
+            (r#"{"a": "#, "}")
+        } else {
+            ("[", "]")
+        };
+        format!("{}1e400{}", open.repeat(depth), close.repeat(depth))
+    }
+
+    /// What JSON.parse reads from [`nested_json_text`].
+    fn nested_json_value(depth: usize, objects: bool) -> Value {
+        let mut value = Value::Null;
+        for _ in 0..depth {
+            value = if objects {
+                json!({ "a": value })
+            } else {
+                json!([value])
+            };
+        }
+        value
+    }
+
     fn interval(micros: i64, days: i32, months: i32) -> Vec<u8> {
         [
             &micros.to_be_bytes()[..],
@@ -1351,6 +1433,69 @@ mod tests {
             dec(&Type::JSON_ARRAY, &docs),
             Cell::List(vec![Cell::Json(json!("\u{FFFD}"))])
         );
+    }
+
+    #[test]
+    fn json_nested_up_to_512_levels_is_parsed() {
+        // JSON.parse has no depth limit; serde_json's own stops at 128.
+        for depth in [127, 128, 129, 512] {
+            for objects in [false, true] {
+                let text = nested_json_text(depth, objects);
+                let expected = stringify_pretty(&nested_json_value(depth, objects));
+                let json = dec(&Type::JSON, text.as_bytes());
+                let jsonb = dec(&Type::JSONB, format!("\x01{text}").as_bytes());
+                for cell in [json, jsonb] {
+                    let written = stringify_pretty(&raw_json(&cell));
+                    assert!(written == expected, "depth {depth}, objects {objects}");
+                }
+            }
+        }
+        let docs = array(oid::JSON, &[(1, 1)], &[bytes(&nested_json_text(300, true))]);
+        let written = stringify_pretty(&raw_json(&dec(&Type::JSON_ARRAY, &docs)));
+        assert!(written == stringify_pretty(&json!([nested_json_value(300, true)])));
+    }
+
+    #[test]
+    fn json_nested_deeper_than_512_levels_is_an_error() {
+        // Deliberate difference: the TypeScript read any depth, and its
+        // JSON.stringify ran out of stack past about 6,000 levels.
+        for depth in [513, 100_000] {
+            for objects in [false, true] {
+                let text = nested_json_text(depth, objects);
+                assert_eq!(
+                    dec_err(&Type::JSON, text.as_bytes()),
+                    "a json value nested deeper than 512 levels"
+                );
+                assert_eq!(
+                    dec_err(&Type::JSONB, format!("\x01{text}").as_bytes()),
+                    "a json value nested deeper than 512 levels"
+                );
+            }
+        }
+        // Brackets inside strings do not nest.
+        let text = format!(r#"["{}"]"#, "[{".repeat(1000));
+        assert_json(
+            &dec(&Type::JSON, text.as_bytes()),
+            json!(["[{".repeat(1000)]),
+        );
+    }
+
+    #[test]
+    fn a_deep_json_value_is_parsed_off_the_callers_stack() {
+        // Parsing 512 levels of objects takes over 1 MiB of stack in a
+        // debug build, far more than this thread's 256 KiB, so decode must
+        // parse it on a stack of its own, as it must on a tokio worker's.
+        let text = format!("\x01{}", nested_json_text(512, true));
+        let decoded = std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || decode(&Type::JSONB, Some(text.as_bytes())))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        // Compared, and dropped, on this thread's 2 MiB stack.
+        let written = stringify_pretty(&raw_json(&decoded));
+        assert!(written == stringify_pretty(&nested_json_value(512, true)));
     }
 
     #[test]
