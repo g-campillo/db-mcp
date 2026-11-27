@@ -7,6 +7,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::js::js_trim;
+
 /// How many milliseconds one of `unit` is, or `None` for an unknown unit.
 fn unit_ms(unit: &str) -> Option<f64> {
     match unit {
@@ -23,7 +25,7 @@ fn unit_ms(unit: &str) -> Option<f64> {
 
 /// Parses a Go duration string and returns it in milliseconds.
 pub fn parse_go_duration(input: &str) -> Result<f64> {
-    let s = input.trim();
+    let s = js_trim(input);
     let b = s.as_bytes();
     if b.is_empty() {
         bail!("invalid duration \"{input}\"");
@@ -121,5 +123,18 @@ mod tests {
                 "{input:?} should be rejected"
             );
         }
+    }
+
+    /// The input is trimmed the way JavaScript's trim() trims it: a leading
+    /// byte order mark goes, a trailing U+0085 NEXT LINE stays and so becomes
+    /// part of the unit.
+    #[test]
+    fn trims_as_javascript_does() {
+        let got = parse_go_duration("\u{feff}30s").unwrap();
+        assert!((got - 30_000.0).abs() < 1e-6, "got {got}");
+        assert_eq!(
+            parse_go_duration("30s\u{85}").unwrap_err().to_string(),
+            "unknown unit \"s\u{85}\" in duration \"30s\u{85}\""
+        );
     }
 }

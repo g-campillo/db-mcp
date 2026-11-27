@@ -12,7 +12,8 @@ use std::time::SystemTime;
 use anyhow::{Result, anyhow};
 use serde::Serialize;
 
-use crate::config::{js_trim, parse_go_bool};
+use crate::config::parse_go_bool;
+use crate::js::js_trim;
 use crate::paths::app_config_dir;
 
 /// One audited statement.

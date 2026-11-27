@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 
 use crate::drivers::{SqlDriver, resolve_driver};
 use crate::duration::parse_go_duration;
+use crate::js::js_trim;
 use crate::paths::app_config_dir;
 use crate::permissions::{PermSet, parse_perms};
 
@@ -229,14 +230,6 @@ pub(crate) fn parse_go_bool(s: &str) -> Option<bool> {
         "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
         _ => None,
     }
-}
-
-/// Trims what JavaScript's String.prototype.trim trims, so values are cut
-/// exactly as the TypeScript build cut them. That set is Unicode White_Space
-/// (what `str::trim` uses) minus U+0085 NEXT LINE, plus U+FEFF, the byte
-/// order mark.
-pub(crate) fn js_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
 #[cfg(test)]
@@ -494,39 +487,6 @@ mod tests {
                 "{label}: {message:?} lacks {want:?}"
             );
         }
-    }
-
-    /// The code points Node's trim() strips, found by running every code point
-    /// through it.
-    fn trimmed_by_javascript(c: char) -> bool {
-        matches!(
-            u32::from(c),
-            0x9..=0xd
-                | 0x20
-                | 0xa0
-                | 0x1680
-                | 0x2000..=0x200a
-                | 0x2028
-                | 0x2029
-                | 0x202f
-                | 0x205f
-                | 0x3000
-                | 0xfeff
-        )
-    }
-
-    #[test]
-    fn js_trim_strips_exactly_what_javascript_strips() {
-        let mut buf = [0u8; 4];
-        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
-            assert_eq!(
-                js_trim(c.encode_utf8(&mut buf)).is_empty(),
-                trimmed_by_javascript(c),
-                "U+{:04X}",
-                u32::from(c)
-            );
-        }
-        assert_eq!(js_trim(" \u{85}x\u{feff} "), "\u{85}x");
     }
 
     #[test]

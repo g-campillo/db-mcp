@@ -15,6 +15,7 @@ use std::fmt;
 use anyhow::{Result, bail};
 
 use crate::drivers::SqlDriver;
+use crate::js::{js_split_whitespace, js_trim};
 
 /// A classified SQL operation (CRUD). The declaration order is the canonical
 /// order, so a `PermSet` iterates read, create, update, delete.
@@ -55,7 +56,7 @@ pub type PermSet = BTreeSet<Op>;
 pub fn parse_perms(s: &str) -> Result<PermSet> {
     let mut ps = PermSet::new();
     for raw in s.split(',') {
-        let tok = raw.trim().to_lowercase();
+        let tok = js_trim(raw).to_lowercase();
         if tok.is_empty() {
             continue;
         }
@@ -121,8 +122,7 @@ fn classify(sql: &str, driver: SqlDriver) -> Result<Classification> {
 /// Reports whether scrubbed SQL holds more than one statement: any semicolon
 /// other than trailing ones.
 fn multi_statement(scrubbed: &str) -> bool {
-    scrubbed
-        .trim()
+    js_trim(scrubbed)
         .trim_end_matches([';', ' ', '\t', '\r', '\n'])
         .contains(';')
 }
@@ -152,9 +152,7 @@ pub fn returns_rows(sql: &str, driver: SqlDriver) -> bool {
 /// The first whitespace-separated field after any leading whitespace and '(',
 /// upper-cased.
 fn leading_keyword(scrubbed: &str) -> String {
-    scrubbed
-        .trim_start_matches([' ', '\t', '\r', '\n', '('])
-        .split_whitespace()
+    js_split_whitespace(scrubbed.trim_start_matches([' ', '\t', '\r', '\n', '(']))
         .next()
         .unwrap_or("")
         .to_uppercase()
@@ -912,5 +910,34 @@ mod tests {
         for (sql, want) in cases {
             assert_eq!(returns_rows(sql, SqlDriver::Pgx), want, "{sql:?}");
         }
+    }
+
+    /// JavaScript's trim() and \s strip and split on a byte order mark, but
+    /// not on U+0085 NEXT LINE.
+    #[test]
+    fn parse_perms_trims_as_javascript_does() {
+        assert_eq!(
+            parse_perms("read,\u{feff}create").unwrap(),
+            set(&[Op::Read, Op::Create])
+        );
+        assert_eq!(
+            parse_perms("read\u{85}").unwrap_err().to_string(),
+            "unknown permission \"read\u{85}\" (valid: read, create, update, delete)"
+        );
+    }
+
+    #[test]
+    fn multi_statement_check_trims_as_javascript_does() {
+        let r = set(&[Op::Read]);
+        let err = authorize("SELECT 1;\u{85}", SqlDriver::Pgx, &r, false).unwrap_err();
+        assert_eq!(err.to_string(), "only one statement per call is allowed");
+        let ops = authorize("SELECT 1;\u{feff}", SqlDriver::Pgx, &r, false).unwrap();
+        assert_eq!(ops, vec![Op::Read]);
+    }
+
+    #[test]
+    fn leading_keyword_splits_on_javascript_whitespace() {
+        assert!(returns_rows("\u{feff}SELECT 1", SqlDriver::Pgx));
+        assert!(!returns_rows("SELECT\u{85}1", SqlDriver::Pgx));
     }
 }

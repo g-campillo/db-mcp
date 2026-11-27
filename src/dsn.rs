@@ -20,6 +20,7 @@ use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::drivers::{DriverInfo, SqlDriver, resolve_driver};
+use crate::js::js_trim;
 
 /// The discrete fields a DSN is assembled from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -155,7 +156,7 @@ pub fn build_dsn(driver: SqlDriver, f: &DsnFields) -> Result<String> {
 /// Parsing follows the WHATWG URL rules, so a bare '@' in a password (which
 /// go-ora's escaping leaves alone) is handled: the last '@' ends the userinfo.
 pub fn parse_dsn(driver: SqlDriver, dsn: &str) -> Result<DsnParts> {
-    let Ok(u) = Url::parse(dsn.trim()) else {
+    let Ok(u) = Url::parse(js_trim(dsn)) else {
         bail!("could not parse the connection string as a URL");
     };
 
@@ -229,7 +230,7 @@ pub fn oracle_connect_string(parts: &DsnParts) -> String {
 /// driver up front ("postgres://", "sqlserver://", "oracle://"), so a stored
 /// connection can be probed without asking which engine it belongs to.
 pub fn driver_from_dsn(dsn: &str) -> Option<DriverInfo> {
-    let (scheme, _) = dsn.trim().split_once("://")?;
+    let (scheme, _) = js_trim(dsn).split_once("://")?;
     let mut chars = scheme.chars();
     let starts_with_letter = chars.next().is_some_and(|c| c.is_ascii_alphabetic());
     let rest_valid = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'));
@@ -474,5 +475,21 @@ mod tests {
         assert_eq!(ora, Some(SqlDriver::Oracle));
         assert!(driver_from_dsn("mysql://u:p@h/d").is_none());
         assert!(driver_from_dsn("h:5432/d").is_none());
+    }
+
+    /// JavaScript's trim() strips a byte order mark and keeps U+0085, which
+    /// the URL parser then percent-encodes into the path.
+    #[test]
+    fn trims_the_dsn_as_javascript_does() {
+        let p = parse_dsn(SqlDriver::Pgx, "\u{feff}postgres://u:p@h:5432/db").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("h", 5432));
+        assert_eq!(p.database, "db");
+
+        let p = parse_dsn(SqlDriver::Pgx, "postgres://u:p@h:5432/db\u{85}").unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("h", 5432));
+        assert_eq!(p.database, "db\u{85}");
+
+        let ora = driver_from_dsn("\u{feff}oracle://u:p@h/x").map(|i| i.sql_driver);
+        assert_eq!(ora, Some(SqlDriver::Oracle));
     }
 }

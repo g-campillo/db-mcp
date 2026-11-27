@@ -9,6 +9,7 @@ pub mod config;
 pub mod drivers;
 pub mod dsn;
 pub mod duration;
+pub mod js;
 pub mod keychain;
 pub mod paths;
 pub mod permissions;

@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Result, anyhow, bail};
 
-use crate::config::js_trim;
+use crate::js::js_trim;
 
 const SERVICE_PREFIX: &str = "db-mcp";
 
