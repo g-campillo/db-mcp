@@ -3,6 +3,7 @@
 
 pub mod mssql;
 pub mod normalize;
+pub mod oracle;
 pub mod oracle_values;
 pub mod pg_values;
 pub mod pool;
@@ -11,7 +12,7 @@ pub mod rows;
 
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -91,9 +92,8 @@ pub async fn open_adapter(cfg: &ResolvedConfig, dsn: &str) -> Result<Arc<dyn DbA
             postgres::PostgresAdapter::open(cfg.clone(), dsn).await?,
         )),
         SqlDriver::SqlServer => Ok(Arc::new(mssql::MssqlAdapter::open(cfg.clone(), dsn).await?)),
-        SqlDriver::Oracle => Err(anyhow!(
-            "{} support is not available in this build yet",
-            cfg.display_name
+        SqlDriver::Oracle => Ok(Arc::new(
+            oracle::OracleAdapter::open(cfg.clone(), dsn).await?,
         )),
     }
 }
@@ -169,14 +169,14 @@ mod tests {
     }
 
     #[test]
-    fn open_adapter_is_not_available_for_oracle_yet() {
-        let cfg = cfg_for("oracle", "x://h/db");
-        let Err(err) = ready(open_adapter(&cfg, "x://h/db")) else {
+    fn open_adapter_hands_oracle_the_dsn() {
+        // The DSN is read before any pool is created.
+        let Err(err) = ready(open_adapter(&cfg_for("oracle", "x://h/db"), "not a url")) else {
             panic!("oracle opened");
         };
         assert_eq!(
             err.to_string(),
-            "oracle support is not available in this build yet"
+            "could not parse the connection string as a URL"
         );
     }
 }
