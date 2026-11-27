@@ -3,6 +3,8 @@
 
 pub mod normalize;
 pub mod pg_values;
+pub mod pool;
+pub mod postgres;
 pub mod rows;
 
 use std::sync::Arc;
@@ -82,10 +84,11 @@ pub trait DbAdapter: Send + Sync {
 
 /// Opens the configured driver and verifies it can connect.
 pub async fn open_adapter(cfg: &ResolvedConfig, dsn: &str) -> Result<Arc<dyn DbAdapter>> {
-    // No driver is ported yet; each arm will open its adapter with the DSN.
-    let _ = dsn;
     match cfg.sql_driver {
-        SqlDriver::Pgx | SqlDriver::SqlServer | SqlDriver::Oracle => Err(anyhow!(
+        SqlDriver::Pgx => Ok(Arc::new(
+            postgres::PostgresAdapter::open(cfg.clone(), dsn).await?,
+        )),
+        SqlDriver::SqlServer | SqlDriver::Oracle => Err(anyhow!(
             "{} support is not available in this build yet",
             cfg.display_name
         )),
@@ -127,21 +130,34 @@ mod tests {
         );
     }
 
+    fn cfg_for(driver: &str, dsn: &str) -> ResolvedConfig {
+        let env = [("DB_DRIVER", driver), ("DB_DSN", dsn)];
+        load_config(|k| {
+            env.iter()
+                .find(|(name, _)| *name == k)
+                .map(|(_, v)| v.to_string())
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn open_adapter_is_not_available_for_any_driver_yet() {
-        let cases = [
-            ("postgresql", "postgres"),
-            ("mssql", "sqlserver"),
-            ("oracle", "oracle"),
-        ];
+    fn open_adapter_hands_postgres_the_dsn() {
+        // The DSN is read before any connection is made.
+        let dsn = "postgres://h/db?sslkey=/client.key";
+        let Err(err) = ready(open_adapter(&cfg_for("postgresql", dsn), dsn)) else {
+            panic!("postgres opened");
+        };
+        assert_eq!(
+            err.to_string(),
+            "postgres DSN option \"sslkey\" is not supported"
+        );
+    }
+
+    #[test]
+    fn open_adapter_is_not_available_for_sql_server_or_oracle_yet() {
+        let cases = [("mssql", "sqlserver"), ("oracle", "oracle")];
         for (driver, display_name) in cases {
-            let env = [("DB_DRIVER", driver), ("DB_DSN", "x://h/db")];
-            let cfg = load_config(|k| {
-                env.iter()
-                    .find(|(name, _)| *name == k)
-                    .map(|(_, v)| v.to_string())
-            })
-            .unwrap();
+            let cfg = cfg_for(driver, "x://h/db");
             let Err(err) = ready(open_adapter(&cfg, "x://h/db")) else {
                 panic!("{driver} opened");
             };

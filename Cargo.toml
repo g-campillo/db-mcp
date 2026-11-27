@@ -10,15 +10,20 @@ publish = false
 [dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.92"
+bytes = "1.12.2"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = "4.6.10"
+futures-util = "0.3.34"
 humantime = "2.4.0"
 libc = "0.2.191"
+native-tls = "0.2.18"
 percent-encoding = "2.3.2"
+postgres-native-tls = "0.5.3"
 rpassword = "7.5.5"
 ryu-js = "1.0.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-std", "io-util", "process", "signal"] }
 tokio-postgres = "0.7.18"
 url = "2.5.8"
 
