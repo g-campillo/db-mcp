@@ -115,7 +115,9 @@ pub(crate) fn decode_in<Tz: TimeZone>(tz: &Tz, ty: &Type, raw: Option<&[u8]>) ->
 
 /// Where a value sits. pg-types' array parsers treat two things differently
 /// from its column parsers: numeric[] elements are numbers, and an invalid
-/// Date in an array is written as null rather than failing the query.
+/// Date in an array is written as null rather than failing the query. And
+/// normalize capped a json or jsonb column that JSON.parse turned into a
+/// string, but left arrays, and so the strings in a json[], alone.
 #[derive(Clone, Copy, PartialEq)]
 enum Place {
     Column,
@@ -143,9 +145,9 @@ fn value<Tz: TimeZone>(tz: &Tz, ty: &Type, raw: &[u8], place: Place) -> Result<C
         oid::FLOAT4 => Cell::Number(float4(f32::from_be_bytes(be(raw)?))),
         oid::FLOAT8 => Cell::Number(f64::from_be_bytes(be(raw)?)),
         oid::BYTEA => Cell::Bytes(raw.to_vec()),
-        oid::JSON => Cell::Json(parse_json(raw)?),
+        oid::JSON => json_cell(parse_json(raw)?, place),
         oid::JSONB => match raw.split_first() {
-            Some((1, text)) => Cell::Json(parse_json(text)?),
+            Some((1, text)) => json_cell(parse_json(text)?, place),
             Some((version, _)) => bail!("unsupported jsonb version {version}"),
             None => bail!("an empty binary jsonb value"),
         },
@@ -418,6 +420,17 @@ fn float4(x: f32) -> f64 {
         return f64::from(x);
     }
     x.to_string().parse().unwrap_or(f64::from(x))
+}
+
+/// A parsed json or jsonb value: a column whose value is a JSON string is
+/// [`Cell::Text`], so normalize caps it as it capped the JS string
+/// JSON.parse returned; anything else, and any value in an array, is
+/// [`Cell::Json`].
+fn json_cell(parsed: Value, place: Place) -> Cell {
+    match parsed {
+        Value::String(s) if place == Place::Column => Cell::Text(s),
+        other => Cell::Json(other),
+    }
 }
 
 /// JSON.parse, through [`from_parsed_json`].
@@ -770,7 +783,7 @@ mod tests {
     use tokio_postgres::types::{Field, Kind};
 
     use super::*;
-    use crate::db::normalize::raw_json;
+    use crate::db::normalize::{normalize, raw_json};
     use crate::json::stringify_pretty;
 
     /// UTC-05:00, the zone local dates and timestamps are read in here.
@@ -1131,6 +1144,28 @@ mod tests {
         );
         assert!(dec_err(&Type::JSONB, b"\x02{}").contains("jsonb version 2"));
         assert!(dec_err(&Type::JSON, b"{").contains("json"));
+    }
+
+    #[test]
+    fn a_top_level_json_string_is_text_so_normalize_caps_it() {
+        // JSON.parse returned a JS string, which normalize capped like text.
+        assert_eq!(dec(&Type::JSON, br#""abc""#), text("abc"));
+        assert_eq!(dec(&Type::JSONB, b"\x01\"abc\""), text("abc"));
+        assert_eq!(
+            normalize(&dec(&Type::JSONB, b"\x01\"abcdef\""), 3),
+            json!("abc... [truncated, 6 bytes total]")
+        );
+        // normalize leaves arrays alone, so their elements stay parsed JSON.
+        let docs = array(oid::JSON, &[(1, 1)], &[bytes(r#""abc""#)]);
+        assert_eq!(
+            dec(&Type::JSON_ARRAY, &docs),
+            Cell::List(vec![Cell::Json(json!("abc"))])
+        );
+        let docs = array(oid::JSONB, &[(1, 1)], &[Some(b"\x01\"abc\"".to_vec())]);
+        assert_eq!(
+            dec(&Type::JSONB_ARRAY, &docs),
+            Cell::List(vec![Cell::Json(json!("abc"))])
+        );
     }
 
     #[test]
