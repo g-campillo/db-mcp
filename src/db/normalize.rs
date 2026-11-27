@@ -118,9 +118,24 @@ pub fn local_to_utc(ndt: NaiveDateTime) -> DateTime<Utc> {
 pub(crate) fn local_to_utc_in<Tz: TimeZone>(tz: &Tz, ndt: NaiveDateTime) -> DateTime<Utc> {
     match tz.from_local_datetime(&ndt) {
         MappedLocalTime::Single(t) => return t.to_utc(),
-        // Not `earliest()`: chrono::Local orders the two by offset, not by
-        // time, so the first can be the later instant.
-        MappedLocalTime::Ambiguous(a, b) => return a.to_utc().min(b.to_utc()),
+        MappedLocalTime::Ambiguous(a, b) => {
+            // chrono::Local also reports the first second after a repeated
+            // span (the wall time a fall-back jumps back from) as ambiguous,
+            // with one candidate whose offset is not in force at its own
+            // instant: drop that one. And not `earliest()`: chrono::Local
+            // orders the two by offset, not by time, so the first can be the
+            // later instant.
+            let in_force = |t: &DateTime<Tz>| {
+                tz.offset_from_utc_datetime(&t.naive_utc()).fix() == t.offset().fix()
+            };
+            let earlier = a.to_utc().min(b.to_utc());
+            return [a, b]
+                .into_iter()
+                .filter(|t| in_force(t))
+                .map(|t| t.to_utc())
+                .min()
+                .unwrap_or(earlier);
+        }
         MappedLocalTime::None => {}
     }
     // A gap. The offset a day earlier is the one in force before it, as
@@ -325,6 +340,8 @@ mod tests {
             (local(2026, 3, 8, 2, 30, 0), "2026-03-08T07:30:00.000Z"),
             // Repeated by fall-back: the earlier instant (EDT).
             (local(2026, 11, 1, 1, 30, 0), "2026-11-01T05:30:00.000Z"),
+            // The wall time fall-back jumps back from: only EST has it.
+            (local(2026, 11, 1, 2, 0, 0), "2026-11-01T07:00:00.000Z"),
             (local(2026, 7, 29, 12, 34, 56), "2026-07-29T16:34:56.000Z"),
         ];
         for (ndt, golden) in cases {
@@ -354,6 +371,16 @@ mod tests {
                     (local(2026, 11, 1, 1, 30, 0), "2026-11-01T05:30:00.000Z"),
                     (local(2026, 11, 1, 1, 0, 0), "2026-11-01T05:00:00.000Z"),
                     (local(2026, 11, 1, 1, 59, 59), "2026-11-01T05:59:59.000Z"),
+                    // The wall time fall-back jumps back from, and its first
+                    // second, which chrono reports as ambiguous: only EST has
+                    // them.
+                    (local(2026, 11, 1, 2, 0, 0), "2026-11-01T07:00:00.000Z"),
+                    (
+                        local(2026, 11, 1, 2, 0, 0) + TimeDelta::milliseconds(999),
+                        "2026-11-01T07:00:00.999Z",
+                    ),
+                    (local(2026, 11, 1, 2, 0, 1), "2026-11-01T07:00:01.000Z"),
+                    (local(1970, 10, 25, 2, 0, 0), "1970-10-25T07:00:00.000Z"),
                     // Skipped by spring-forward: read with the offset before the gap (EST).
                     (local(2026, 3, 8, 2, 30, 0), "2026-03-08T07:30:00.000Z"),
                     (local(2026, 7, 29, 12, 34, 56), "2026-07-29T16:34:56.000Z"),
@@ -361,7 +388,23 @@ mod tests {
                 // A half-hour shift: +11:00 in summer, +10:30 in winter.
                 "Australia/Lord_Howe" => vec![
                     (local(2026, 4, 5, 1, 45, 0), "2026-04-04T14:45:00.000Z"),
+                    (local(2026, 4, 5, 2, 0, 0), "2026-04-04T15:30:00.000Z"),
                     (local(2026, 10, 4, 2, 15, 0), "2026-10-03T15:45:00.000Z"),
+                ],
+                "Europe/London" => vec![
+                    (local(2026, 10, 25, 1, 30, 0), "2026-10-25T00:30:00.000Z"),
+                    (local(2026, 10, 25, 2, 0, 0), "2026-10-25T02:00:00.000Z"),
+                    (local(2026, 10, 25, 3, 0, 0), "2026-10-25T03:00:00.000Z"),
+                ],
+                // Fall-back at midnight, to the evening before.
+                "America/Sao_Paulo" => vec![
+                    (local(2019, 2, 16, 23, 30, 0), "2019-02-17T01:30:00.000Z"),
+                    (local(2019, 2, 17, 0, 0, 0), "2019-02-17T03:00:00.000Z"),
+                ],
+                // A two-hour shift: +02 in summer, +00 in winter.
+                "Antarctica/Troll" => vec![
+                    (local(2026, 10, 25, 2, 0, 0), "2026-10-25T00:00:00.000Z"),
+                    (local(2026, 10, 25, 3, 0, 0), "2026-10-25T03:00:00.000Z"),
                 ],
                 other => panic!("no cases for TZ={other}"),
             };
@@ -379,7 +422,13 @@ mod tests {
         }
         let (_crate, module) = module_path!().split_once("::").unwrap();
         let name = format!("{module}::local_to_utc_reads_the_process_time_zone_as_javascript_does");
-        for zone in ["America/New_York", "Australia/Lord_Howe"] {
+        for zone in [
+            "America/New_York",
+            "Australia/Lord_Howe",
+            "Europe/London",
+            "America/Sao_Paulo",
+            "Antarctica/Troll",
+        ] {
             let out = Command::new(std::env::current_exe().unwrap())
                 .args([name.as_str(), "--exact", "--nocapture"])
                 .env("TZ", zone)
