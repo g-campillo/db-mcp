@@ -1,8 +1,9 @@
 //! db-mcp: an MCP server that runs SQL against PostgreSQL, SQL Server or
 //! Oracle, one database per process, with per-project permission gating.
 //!
-//! The library holds all of the logic; the `db-mcp` binary (src/main.rs, added
-//! with the CLI) is a thin entry point on top of it.
+//! The library holds all of the logic. The `db-mcp` binary, src/main.rs, is
+//! a thin entry point on top of it: it picks server or CLI mode from the
+//! arguments and stdin ([`cli::mode`]) and hands over to the library.
 
 pub mod audit;
 pub mod cli;

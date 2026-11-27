@@ -37,6 +37,12 @@ pub fn js_split_whitespace(s: &str) -> impl Iterator<Item = &str> {
     s.split(is_js_whitespace).filter(|f| !f.is_empty())
 }
 
+/// A string's JavaScript `.length`: its length in UTF-16 code units, so a
+/// character outside the Basic Multilingual Plane counts as two.
+pub fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +92,14 @@ mod tests {
         assert_eq!(fields, ["a\u{85}b", "c"]);
         let fields: Vec<&str> = js_split_whitespace("\u{feff}SELECT 1").collect();
         assert_eq!(fields, ["SELECT", "1"]);
+    }
+
+    #[test]
+    fn utf16_len_counts_what_javascript_length_counts() {
+        assert_eq!(utf16_len(""), 0);
+        assert_eq!(utf16_len("help [command]"), 14);
+        assert_eq!(utf16_len("é—"), 2);
+        assert_eq!(utf16_len("😀"), 2);
+        assert_eq!(utf16_len("a😀b"), 4);
     }
 }
