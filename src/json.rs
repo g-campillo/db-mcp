@@ -112,7 +112,8 @@ pub fn js_key_order<I: IntoIterator<Item = String>>(keys: I) -> Vec<String> {
 /// What JSON.parse would have produced: every number through f64 and
 /// [`js_number`], object keys in JavaScript's order, recursively. serde_json
 /// already keeps a repeated key's first position with its last value, as
-/// JSON.parse does.
+/// JSON.parse does, and with its float_roundtrip feature reads a number as
+/// the nearest f64, as JSON.parse does.
 pub fn from_parsed_json(v: Value) -> Value {
     match v {
         Value::Number(n) => js_number(n.as_f64().unwrap_or(f64::NAN)),
@@ -417,5 +418,29 @@ mod tests {
             stringify_pretty(&from_parsed_json(parsed)),
             "{\n  \"a\": 3,\n  \"b\": 2\n}"
         );
+    }
+
+    /// serde_json reads numbers correctly rounded only with its
+    /// float_roundtrip feature, which JSON.parse's reading needs.
+    #[test]
+    fn parsed_numbers_are_rounded_as_json_parse_rounds_them() {
+        // Each golden is JSON.stringify(JSON.parse(text), null, 2).
+        let cases = [
+            ("-123456789012345678901", "-123456789012345680000"),
+            ("1082657.2217047215", "1082657.2217047215"),
+            ("1.2319406347812271743e-284", "1.2319406347812271e-284"),
+            (
+                "[123456789012345678901234567890, 0.1000000000000000055511151231257827, 2.2250738585072011e-308]",
+                "[\n  1.2345678901234568e+29,\n  0.1,\n  2.225073858507201e-308\n]",
+            ),
+        ];
+        for (text, golden) in cases {
+            let parsed: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                stringify_pretty(&from_parsed_json(parsed)),
+                golden,
+                "{text}"
+            );
+        }
     }
 }

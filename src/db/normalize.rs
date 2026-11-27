@@ -2,7 +2,9 @@
 //! cannot blow up a whole response: src/db/normalize.ts, plus how
 //! JSON.stringify wrote the driver values that normalize left alone.
 
-use chrono::{DateTime, Datelike, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, MappedLocalTime, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike, Utc,
+};
 use serde_json::{Value, json};
 
 use crate::json::js_number;
@@ -114,8 +116,12 @@ pub fn local_to_utc(ndt: NaiveDateTime) -> DateTime<Utc> {
 
 /// [`local_to_utc`] in the time zone `tz`.
 pub(crate) fn local_to_utc_in<Tz: TimeZone>(tz: &Tz, ndt: NaiveDateTime) -> DateTime<Utc> {
-    if let Some(earliest) = tz.from_local_datetime(&ndt).earliest() {
-        return earliest.to_utc();
+    match tz.from_local_datetime(&ndt) {
+        MappedLocalTime::Single(t) => return t.to_utc(),
+        // Not `earliest()`: chrono::Local orders the two by offset, not by
+        // time, so the first can be the later instant.
+        MappedLocalTime::Ambiguous(a, b) => return a.to_utc().min(b.to_utc()),
+        MappedLocalTime::None => {}
     }
     // A gap. The offset a day earlier is the one in force before it, as
     // ECMAScript's UTC(t) and Temporal's "compatible" disambiguation read it.
@@ -126,7 +132,9 @@ pub(crate) fn local_to_utc_in<Tz: TimeZone>(tz: &Tz, ndt: NaiveDateTime) -> Date
 
 #[cfg(test)]
 mod tests {
-    use chrono::{FixedOffset, NaiveDate};
+    use std::process::Command;
+
+    use chrono::{FixedOffset, Local, NaiveDate};
     use serde_json::json;
 
     use super::*;
@@ -324,6 +332,65 @@ mod tests {
                 iso_millis(&local_to_utc_in(&new_york, ndt)),
                 golden,
                 "{ndt}"
+            );
+        }
+    }
+
+    /// Set in the child processes that
+    /// [`local_to_utc_reads_the_process_time_zone_as_javascript_does`] starts
+    /// with TZ set: a running test cannot safely change its own time zone.
+    const LOCAL_TZ_CHILD: &str = "DB_MCP_TEST_LOCAL_TZ_CHILD";
+
+    /// local_to_utc through chrono::Local itself, which orders an ambiguous
+    /// time's two instants by offset rather than by time, unlike chrono_tz.
+    /// Each golden is TZ=<zone> node -e 'console.log(new Date(y, m - 1, d, h, mi, s).toISOString())'.
+    #[test]
+    fn local_to_utc_reads_the_process_time_zone_as_javascript_does() {
+        if std::env::var_os(LOCAL_TZ_CHILD).is_some() {
+            let zone = std::env::var("TZ").unwrap();
+            let cases = match zone.as_str() {
+                "America/New_York" => vec![
+                    // Repeated by fall-back: the earlier instant (EDT).
+                    (local(2026, 11, 1, 1, 30, 0), "2026-11-01T05:30:00.000Z"),
+                    (local(2026, 11, 1, 1, 0, 0), "2026-11-01T05:00:00.000Z"),
+                    (local(2026, 11, 1, 1, 59, 59), "2026-11-01T05:59:59.000Z"),
+                    // Skipped by spring-forward: read with the offset before the gap (EST).
+                    (local(2026, 3, 8, 2, 30, 0), "2026-03-08T07:30:00.000Z"),
+                    (local(2026, 7, 29, 12, 34, 56), "2026-07-29T16:34:56.000Z"),
+                ],
+                // A half-hour shift: +11:00 in summer, +10:30 in winter.
+                "Australia/Lord_Howe" => vec![
+                    (local(2026, 4, 5, 1, 45, 0), "2026-04-04T14:45:00.000Z"),
+                    (local(2026, 10, 4, 2, 15, 0), "2026-10-03T15:45:00.000Z"),
+                ],
+                other => panic!("no cases for TZ={other}"),
+            };
+            assert!(
+                matches!(
+                    Local.from_local_datetime(&cases[0].0),
+                    MappedLocalTime::Ambiguous(..)
+                ),
+                "chrono::Local did not load TZ={zone}"
+            );
+            for (ndt, golden) in cases {
+                assert_eq!(iso_millis(&local_to_utc(ndt)), golden, "TZ={zone} {ndt}");
+            }
+            return;
+        }
+        let (_crate, module) = module_path!().split_once("::").unwrap();
+        let name = format!("{module}::local_to_utc_reads_the_process_time_zone_as_javascript_does");
+        for zone in ["America/New_York", "Australia/Lord_Howe"] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([name.as_str(), "--exact", "--nocapture"])
+                .env("TZ", zone)
+                .env(LOCAL_TZ_CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "TZ={zone}:\n{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }
