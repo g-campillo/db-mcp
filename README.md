@@ -249,7 +249,8 @@ parameter.
   `DB_MAX_ROWS`); writes return `rows_affected`.
 - **`list_tables`** `{ schema? }` — tables **and views**, with a `table_type` per row.
 - **`describe_table`** `{ table, schema? }` — columns, primary/unique constraints,
-  foreign keys (both directions) and indexes.
+  foreign keys (both directions) and indexes. A table it cannot find is an error
+  (`table "X" not found; try search_schema`).
 - **`search_schema`** `{ pattern, type?, schema? }` — find tables and/or columns by
   case-insensitive name substring (`type`: `table` | `column`; SQL LIKE wildcards
   pass through).
@@ -386,6 +387,10 @@ deliberate:
   is `0.1`, where the TypeScript gave `0.09999999999999999`), and so do
   numbers inside Oracle `JSON` documents. Postgres `numeric` and SQL Server
   `bigint` were already strings.
+- **`describe_table` on a missing table** returns an error, `table "X" not
+  found; try search_schema` (or `table "X" not found in schema "Y"; try
+  search_schema` when a schema was given), where the TypeScript returned five
+  empty sections.
 - **Postgres connections.** Only the `ssl` and `sslmode` DSN options are
   honoured: `sslrootcert`, `sslcert`, `sslkey`, `uselibpqcompat=true` and
   `sslnegotiation=direct` fail with `postgres DSN option "<name>" is not

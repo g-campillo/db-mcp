@@ -1115,6 +1115,8 @@ mod tests {
             pretty(&db.search_schema("WIDG", "", "public").await.unwrap()),
             SEARCH_WIDG_JSON
         );
+        // The adapter answers a table it cannot find with empty sections;
+        // tools.rs turns that into the "not found" error.
         let none = db.describe_table("gadgets", "nope").await.unwrap();
         assert!(none.0.iter().all(|(_, r)| r.row_count == 0));
         let plan = db
