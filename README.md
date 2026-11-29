@@ -361,16 +361,22 @@ deliberate:
   surrogate escape in a `json` value comes back as U+FFFD.
 - **Unusual SQL Server values.** tiberius decodes every type, so nothing
   renders as a placeholder, but CLR types (`geography`, `geometry`,
-  `hierarchyid`) come back as their bytes where the TypeScript parsed
-  `geography` and `geometry` into objects, and malformed UTF-16 in
-  `nvarchar` data reads as U+FFFD.
-- **Unusual Oracle values.** `BLOB` and `NCLOB` render as UTF-8 text (the
-  TypeScript failed the whole result on them); interval, `VECTOR`, `REF
-  CURSOR` and object values render as `<unsupported type DB_TYPE_...>`;
-  `XMLTYPE` columns fail the query with `unsupported database type
-  DB_TYPE_XMLTYPE`; objects in `JSON` columns list their keys in name order,
-  not stored order; `NUMBER`'s positive infinity reads as `1e125`, not
-  `1e126`.
+  `hierarchyid`) come back as the hex of their bytes (`0x...`) where the
+  TypeScript parsed `geography` and `geometry` into objects, and malformed
+  UTF-16 in `nvarchar` data reads as U+FFFD.
+- **Unusual Oracle values.** `NCLOB` renders as text and `BLOB` as hex, like
+  other binary values (the TypeScript failed the whole result on them);
+  interval, `VECTOR`, `REF CURSOR` and object values render as
+  `<unsupported type DB_TYPE_...>`; `XMLTYPE` columns fail the query with
+  `unsupported database type DB_TYPE_XMLTYPE`; objects in `JSON` columns list
+  their keys in name order, not stored order; `NUMBER`'s positive infinity
+  reads as `1e125`, not `1e126`.
+- **Binary values** (Postgres `bytea`, SQL Server `binary`/`varbinary` and
+  CLR types, Oracle `RAW`, `LONG RAW` and `BLOB`) come back as `0x` and
+  upper-case hex, e.g. `"0xDEADBEEF"`. The TypeScript decoded them as UTF-8,
+  which turned invalid bytes into U+FFFD and lost them. The 8192-byte cell cap
+  applies to the hex string. Binary inside arrays and inside Oracle `JSON`
+  documents keeps the `{"type": "Buffer", "data": [...]}` form.
 - **Postgres connections.** Only the `ssl` and `sslmode` DSN options are
   honoured: `sslrootcert`, `sslcert`, `sslkey`, `uselibpqcompat=true` and
   `sslnegotiation=direct` fail with `postgres DSN option "<name>" is not
