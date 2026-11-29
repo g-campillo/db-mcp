@@ -377,14 +377,15 @@ deliberate:
   which turned invalid bytes into U+FFFD and lost them. The 8192-byte cell cap
   applies to the hex string. Binary inside arrays and inside Oracle `JSON`
   documents keeps the `{"type": "Buffer", "data": [...]}` form.
-- **Large decimals.** SQL Server `decimal`/`numeric` values with more than 15
-  significant digits come back as their exact decimal text, e.g.
-  `"99999999999999999999999999999999999999"` or `"123456789012.345678"`,
-  where the TypeScript returned a rounded number (`1e+38`). Values with 15 or
-  fewer significant digits stay numbers (the double nearest the exact value,
-  so 0.1 in `decimal(38,38)` is `0.1`, where the TypeScript gave
-  `0.09999999999999999`). Postgres `numeric` and SQL Server `bigint` were
-  already strings.
+- **Large decimals.** SQL Server `decimal`/`numeric` and Oracle `NUMBER`
+  values with more than 15 significant digits come back as their exact
+  decimal text, e.g. `"99999999999999999999999999999999999999"` or
+  `"123456789012.345678"`, where the TypeScript returned a rounded number
+  (`1e+38`). Values with 15 or fewer significant digits stay numbers (for
+  SQL Server, the double nearest the exact value, so 0.1 in `decimal(38,38)`
+  is `0.1`, where the TypeScript gave `0.09999999999999999`), and so do
+  numbers inside Oracle `JSON` documents. Postgres `numeric` and SQL Server
+  `bigint` were already strings.
 - **Postgres connections.** Only the `ssl` and `sslmode` DSN options are
   honoured: `sslrootcert`, `sslcert`, `sslkey`, `uselibpqcompat=true` and
   `sslnegotiation=direct` fail with `postgres DSN option "<name>" is not
