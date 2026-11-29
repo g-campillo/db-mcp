@@ -102,6 +102,23 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// The most significant digits a double round-trips for every decimal.
+/// A database decimal with more comes back as its exact text, so an ID
+/// past 2^53 in a numeric(19,0) column keeps every digit.
+pub const MAX_NUMBER_DIGITS: usize = 15;
+
+/// The significant digits of plain decimal text (no exponent): the
+/// digits from the first non-zero digit to the last non-zero one. The
+/// sign, the decimal point and leading and trailing zeros do not count,
+/// so "1.5", "0.0015" and "150000000000000000000" have 2 and "0" has 0.
+pub fn significant_digits(decimal: &str) -> usize {
+    decimal
+        .trim_matches(|c: char| !c.is_ascii_digit() || c == '0')
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .count()
+}
+
 /// Date.prototype.toISOString: YYYY-MM-DDTHH:MM:SS.mmmZ, milliseconds
 /// truncated; years outside 0..=9999 as a sign plus six digits (+010000,
 /// -000001).
@@ -335,6 +352,21 @@ mod tests {
         assert_eq!(truncate_utf8("héllo", 100), "héllo");
         assert_eq!(truncate_utf8("🙂", 3), "");
         assert_eq!(truncate_utf8("abc", 0), "");
+    }
+
+    #[test]
+    fn significant_digits_count_from_the_first_to_the_last_non_zero_digit() {
+        assert_eq!(significant_digits("0"), 0);
+        assert_eq!(significant_digits("-0.000"), 0);
+        assert_eq!(significant_digits("1.5"), 2);
+        assert_eq!(significant_digits("150000000000000000000"), 2);
+        // 1e37
+        assert_eq!(significant_digits(&format!("1{}", "0".repeat(37))), 1);
+        assert_eq!(significant_digits("100.5"), 4);
+        assert_eq!(significant_digits("1.50000000000000000000"), 2);
+        assert_eq!(significant_digits("-0.00012345678901234567"), 17);
+        assert_eq!(significant_digits("123456789012345"), 15);
+        assert_eq!(significant_digits("9007199254740993"), 16);
     }
 
     #[test]
