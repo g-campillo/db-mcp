@@ -1,9 +1,4 @@
-node_modules/
-dist/
-/db-mcp
-/smoke
+/target
 .mcp.json
 .DS_Store
 .idea/
-
-/target

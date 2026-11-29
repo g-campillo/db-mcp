@@ -87,7 +87,6 @@ cargo build --release     # target/release/db-mcp (and the smoke harness, target
 To put `db-mcp` on your PATH, so `.mcp.json` can just say `"command": "db-mcp"`:
 
 ```sh
-npm unlink -g db-mcp      # only if the old Node build is linked; skip it otherwise
 cargo install --path .    # copies db-mcp (and smoke) into ~/.cargo/bin
 ```
 
