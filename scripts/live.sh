@@ -28,7 +28,7 @@ case "$engine" in
     sqlserver)
         [[ ${DB_MCP_ACCEPT_MSSQL_EULA:-} == yes ]] ||
             die "Review the SQL Server Developer EULA (https://go.microsoft.com/fwlink/?linkid=857698) before setting DB_MCP_ACCEPT_MSSQL_EULA=yes"
-        image=mcr.microsoft.com/mssql/server:2019-latest@sha256:e0f2a0e264b874eff88de0af51d0e28e385696584949cdd1ddc23da56ad0eb3a
+        image=mcr.microsoft.com/mssql/server:2019-CU32-GDR14-ubuntu-20.04@sha256:e3c2c8911e8f28802fc739927755be889bb28576442a639275f2cf6c4a3dce5e
         db_port=1433
         options=(-e ACCEPT_EULA=Y -e MSSQL_PID=Developer -e 'MSSQL_SA_PASSWORD=Smoke!Passw0rd')
         int=int

@@ -5,13 +5,12 @@
 //! Only the DSN lives here; driver, label and permissions stay in the
 //! project's `.mcp.json`, so the Keychain holds the secret and nothing else.
 //!
-//! Listing, existence checks and deletion use macOS's native Security
-//! framework (`security-framework`) directly with structured `OSStatus`
-//! errors and no secret-data prompts. Writes go through `/usr/bin/security -i`
-//! over stdin (hex-encoded, never in argv) and reads go through
-//! `/usr/bin/security find-generic-password` so items remain on
-//! `/usr/bin/security`'s Keychain ACL and `DB_DSN_CMD` continues to work
-//! without GUI prompts.
+//! Listing and existence checks use macOS's native Security framework
+//! (`security-framework`) directly with structured `OSStatus` errors and no
+//! secret-data prompts. Writes go through `/usr/bin/security -i` over stdin
+//! (hex-encoded, never in argv), and reads and deletes go through
+//! `/usr/bin/security` so items stay under `/usr/bin/security`'s Keychain ACL
+//! and `DB_DSN_CMD` continues to work without GUI prompts.
 
 #[cfg(any(target_os = "macos", test))]
 use std::collections::BTreeSet;
@@ -203,22 +202,38 @@ pub fn write_connection(name: &str, dsn: &str) -> Result<()> {
     }
 }
 
-/// Removes a stored connection via Security.framework.
+/// Removes a stored connection via `/usr/bin/security delete-generic-password`.
+///
+/// Deletion goes through `/usr/bin/security` rather than `SecItemDelete`
+/// directly: items created by `/usr/bin/security` are owned by it, so an
+/// unsigned `db-mcp` binary calling `SecItemDelete` fails with
+/// `errSecInvalidOwnerEdit`.
 pub fn delete_connection(name: &str) -> Result<()> {
     let service = service(name)?;
     #[cfg(target_os = "macos")]
     {
-        match ItemSearchOptions::new()
-            .class(ItemClass::generic_password())
-            .service(&service)
-            .delete()
-        {
-            Ok(()) => Ok(()),
-            Err(err) if err.code() == ERR_SEC_ITEM_NOT_FOUND => {
-                bail!("no stored connection named \"{name}\"")
-            }
-            Err(err) => bail!("keychain delete failed: {err}"),
+        if !connection_exists(name)? {
+            bail!("no stored connection named \"{name}\"");
         }
+
+        let mut child = Command::new(SECURITY_BIN)
+            .args(["delete-generic-password", "-s", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| anyhow!("keychain delete failed: could not start security ({e})"))?;
+
+        let mut stderr = child.stderr.take().expect("stderr is piped");
+        let mut err_buf = Vec::new();
+        let _ = (&mut stderr)
+            .take(STDERR_MAX_BYTES as u64)
+            .read_to_end(&mut err_buf);
+        drop(stderr);
+        let status = child
+            .wait()
+            .map_err(|e| anyhow!("keychain delete failed: could not wait for security ({e})"))?;
+        parse_delete_result(name, status, &err_buf)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -410,6 +425,39 @@ fn parse_read_result(status: ExitStatus, stdout: &[u8], stderr: &[u8]) -> Result
     bail!("keychain read failed ({status})")
 }
 
+/// Evaluates the outcome of `/usr/bin/security delete-generic-password`.
+/// Distinguishes missing items from locked-keychain or permission errors, and
+/// also checks stderr for `security:` failures in case an OSStatus truncates
+/// to exit code 0.
+#[cfg(any(target_os = "macos", test))]
+fn parse_delete_result(name: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
+    let stderr_text = String::from_utf8_lossy(stderr);
+    let security_line = stderr_text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with("security:"));
+
+    if status.success() && security_line.is_none() {
+        return Ok(());
+    }
+
+    if status.code() == Some(SECURITY_EXIT_NOT_FOUND)
+        && stderr_text
+            .to_ascii_lowercase()
+            .contains("could not be found")
+    {
+        bail!("no stored connection named \"{name}\"");
+    }
+
+    if let Some(line) = security_line {
+        let clean = line.strip_prefix("security:").unwrap_or(line).trim();
+        if !clean.is_empty() {
+            bail!("keychain delete failed: {clean}");
+        }
+    }
+    bail!("keychain delete failed ({status})")
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
@@ -575,6 +623,41 @@ mod tests {
             .to_string();
         assert!(err.contains("UTF-8"), "{err}");
         assert!(!err.contains("hunter2"), "{err}");
+    }
+
+    #[test]
+    fn parse_delete_result_distinguishes_ok_missing_and_keychain_errors() {
+        parse_delete_result("dev", exit_status(0), b"").unwrap();
+
+        let missing = parse_delete_result(
+            "dev",
+            exit_status(SECURITY_EXIT_NOT_FOUND),
+            b"security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(missing, "no stored connection named \"dev\"");
+
+        let locked = parse_delete_result(
+            "dev",
+            exit_status(36),
+            b"security: SecKeychainItemDelete: User interaction is not allowed.\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            locked.contains("User interaction is not allowed"),
+            "{locked}"
+        );
+
+        let truncated = parse_delete_result(
+            "dev",
+            exit_status(0),
+            b"security: SecKeychainItemDelete: Invalid attempt to change the owner of this item.\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(truncated.contains("Invalid attempt"), "{truncated}");
     }
 
     // Invalid names stop before touching the Keychain.
