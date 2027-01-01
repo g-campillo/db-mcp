@@ -1,17 +1,26 @@
 [package]
 name = "db-mcp"
-version = "1.0.0"
+version = "2.0.0"
+default-run = "db-mcp"
 edition = "2024"
 rust-version = "1.89"
 description = "MCP server that runs SQL against PostgreSQL, SQL Server or Oracle with per-project permissions gating"
 license = "ISC"
 publish = false
 
+[features]
+smoke = ["rmcp/client", "rmcp/transport-child-process"]
+
+[[bin]]
+name = "smoke"
+path = "src/bin/smoke.rs"
+required-features = ["smoke"]
+
 [dependencies]
 anyhow = "1.0.104"
 async-trait = "0.1.92"
 bytes = "1.12.2"
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 clap = "4.6.10"
 futures-util = "0.3.34"
 humantime = "2.4.0"
@@ -20,17 +29,19 @@ native-tls = "0.2.18"
 oracledb = "=26.0.0-beta.6"
 percent-encoding = "2.3.2"
 postgres-native-tls = "0.5.3"
-rmcp = { version = "3.11.0", features = ["server", "transport-io", "client", "transport-child-process"] }
+rmcp = { version = "3.11.0", features = ["server", "transport-io"] }
 rpassword = "7.5.5"
-ryu-js = "1.0.4"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+serde_json = { version = "1.0.154", features = ["arbitrary_precision", "preserve_order", "unbounded_depth"] }
 tiberius = { version = "0.13.0", default-features = false, features = ["tds80", "native-tls", "sql-browser-tokio"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-std", "io-util", "process", "signal"] }
 tokio-postgres = "0.7.18"
-tokio-util = { version = "0.7.20", features = ["compat"] }
+tokio-util = { version = "0.7.20", features = ["compat", "rt"] }
 url = "2.5.8"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
 
 [dev-dependencies]
-chrono-tz = "0.10.4"
 tempfile = "3.27.0"

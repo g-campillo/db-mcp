@@ -1,62 +1,50 @@
-//! Oracle through the oracledb crate in Thin mode, the port of the
-//! TypeScript build's src/db/oracle.ts. Pure Rust, no Oracle Instant Client,
-//! as node-oracledb's Thin mode was pure JavaScript; connections go by host
-//! and port with a service name or SID, and wallets and TNS aliases are not
-//! supported, as before.
+//! Oracle through the pure Rust oracledb Thin driver. Connections use a host
+//! and port with a service name or SID. Wallets and TNS aliases are unsupported.
 //!
-//! The crate's API is synchronous, so every call into it runs on tokio's
-//! blocking pool. A read fetches at most one row past the row cap, as
-//! node-oracledb's maxRows did, so the cap bounds the fetch itself; the
-//! query timeout is the connection's call timeout, as callTimeout was.
+//! Each request runs on Tokio's blocking pool with a per-connection call
+//! timeout. Reads fetch one extra row to detect truncation. DML stays on one
+//! connection through the affected-row check and commit or rollback.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use oracledb::{
-    Connection, FromDbValue, JsonValue, OracleNumber, OracleTimestamp, Pool, PoolConfig, Row,
-    ToDbValue,
+    Connection, FromDbValue, JsonValue, OracleNumber, Pool, PoolConfig, Row, ToDbValue,
 };
 use serde_json::Value;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::ResolvedConfig;
 use crate::db::normalize::{Cell, raw_json};
 use crate::db::oracle_values::{
-    OracleKind, connect_hint, explain_hint, is_verifier_unsupported, kind_of, local_date_cell,
-    number_cell, parse_float_cell, unique_column_names, utc_date_cell,
+    OracleKind, connect_hint, explain_hint, is_verifier_unsupported, kind_of, number_cell,
+    timestamp_cell,
 };
-use crate::db::rows::{RawRow, RowCollector, affected_result};
-use crate::db::{DbAdapter, QueryResult, SectionResult};
+use crate::db::rows::{RawRow, RowCollector, affected_result, unique_column_names};
+use crate::db::{DbAdapter, ExecutionOptions, QueryResult, SectionResult};
 use crate::drivers::SqlDriver;
 use crate::dsn::{DsnParts, oracle_connect_string, parse_dsn};
 use crate::errors::error_message;
-use crate::json::{JsObject, js_number};
+use crate::json::{float_value, from_parsed_json};
+use crate::permissions::StatementPlan;
 
-/// oracle.ts's pool: no connection opened up front (poolMin 0), at most 5.
-/// Its 300-second idle timeout (poolTimeout) has no counterpart in the
-/// crate's PoolConfig, so idle connections stay open until the pool closes.
+/// Grow the pool on demand; `open` checks out the first connection.
+/// PoolConfig has no idle timeout; idle sessions stay open until pool close.
 const MIN_CONNECTIONS: usize = 0;
 const MAX_CONNECTIONS: usize = 5;
 
-/// How long a pooled connection may sit idle before it is pinged on reuse:
-/// no time at all. node-oracledb saw on its socket at once when the
-/// database or the network closed an idle connection, and replaced it; the
-/// crate only finds out by using it. With poolPingInterval's 60 seconds the
-/// first call within a minute of such a drop failed on the dead connection,
-/// so every reuse pings instead, at the cost of one round trip per call.
+/// Ping every reused connection to detect closed idle sockets before a query.
 const PING_INTERVAL: Duration = Duration::ZERO;
 
-/// The most rows one fetch may ask Oracle for: more fails with ORA-01063
-/// (fetch row count exceeds MINSWORDMAXVAL).
-const MAX_FETCH_ROWS: u32 = i32::MAX as u32;
+/// Bound driver buffers independently of the total row limit.
+const MAX_FETCH_ROWS: u32 = 100;
 
 /// Oracle's listener port, where a DSN that names no port connects.
 const DEFAULT_PORT: u16 = 1521;
 
-/// The connect string the pool opens connections with. A DSN without a port
-/// parses to port 0, which node-oracledb read as its default, 1521; the
-/// crate would try port 0 itself, so the default is filled in here.
+/// A missing port parses as zero. Supply Oracle's default before connecting.
 fn connect_string(parts: &DsnParts) -> String {
     if parts.port != 0 {
         return oracle_connect_string(parts);
@@ -76,34 +64,32 @@ pub struct OracleAdapter {
     /// None once closed. Each call holds a handle of its own while it runs,
     /// so the pool closes once the last of them ends.
     pool: Mutex<Option<Arc<Pool>>>,
-    /// One permit per connection the pool may open, held by a call from
-    /// before it asks the pool for a connection until it has handed it back,
-    /// so calls beyond five wait here, as node-oracledb queued them. The
-    /// crate's pool must never have more callers than connections: it gives
-    /// a connection handed back to a waiting caller only if it needs no
-    /// ping, and one that does (every reuse, with [`PING_INTERVAL`] zero) is
-    /// queued for the pool's manager thread without waking it, so the caller
-    /// would wait until some later call came along. With a permit each, a
-    /// caller only waits while the pool opens or pings a connection, and
-    /// that finishing serves it.
+    /// Queue excess callers here. The driver can leave a waiter asleep
+    /// when a returned connection needs a ping before reuse.
     connection_slots: Arc<Semaphore>,
 }
 
 impl OracleAdapter {
-    /// Creates the pool. No connection is opened, as oracle.ts's poolMin 0
-    /// opened none, so the credentials are first tried by the first call.
+    /// Authenticate before handing the pool to the adapter cache.
     pub async fn open(cfg: ResolvedConfig, dsn: &str) -> Result<Self> {
         let parts = parse_dsn(SqlDriver::Oracle, dsn)?;
         let connect_string = connect_string(&parts);
+        let ping_timeout = cfg.timeout.min(Duration::from_secs(5));
         let pool = blocking(move || {
             let config = PoolConfig::default()
                 .set_credentials(&parts.user, &parts.password)
                 .set_connect_string(&connect_string)
                 .map_err(connect_error)?
+                .set_ping_timeout(ping_timeout)
                 .set_min_connections(MIN_CONNECTIONS)
                 .set_max_connections(MAX_CONNECTIONS)
                 .set_ping_interval(Some(PING_INTERVAL));
-            oracledb::create_pool(config).map_err(connect_error)
+            let pool = oracledb::create_pool(config).map_err(connect_error)?;
+            pool.acquire()
+                .map_err(connect_error)?
+                .close()
+                .map_err(connect_error)?;
+            Ok(pool)
         })
         .await?;
         Ok(OracleAdapter {
@@ -121,32 +107,35 @@ impl OracleAdapter {
     }
 
     /// Borrows a connection with the query timeout applied and runs `work`
-    /// on it, once a connection slot is free. Opening a connection fails
-    /// with oracleConnectHint's explanations, which oracle.ts only applied
-    /// when creating the pool, where with poolMin 0 they could not fire.
-    ///
-    /// Handing the connection back rolls back a transaction left open (the
-    /// rows EXPLAIN PLAN wrote, the locks of a SELECT ... FOR UPDATE), as
-    /// node-oracledb's release did: the crate ends the request that way.
-    async fn with_connection<T, F>(&self, work: F) -> Result<T>
+    /// on it. The driver has no public break handle. Its socket timeout
+    /// interrupts blocked I/O, and the worker retains both the checkout and
+    /// permit until the call finishes and the driver ends the request.
+    async fn with_connection<T, F>(&self, cancel: CancellationToken, work: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        F: FnOnce(&Connection, &CancellationToken) -> Result<T> + Send + 'static,
     {
+        // Dropping the async caller must also stop a detached blocking task
+        // from starting a statement or committing it. This token is per call.
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        check_cancelled(&cancel)?;
         let pool = self.pool()?;
         let timeout = self.cfg.timeout;
-        let slot = self
-            .connection_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|err| anyhow!("{err}"))?;
+        let slot = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Oracle request cancelled"),
+            slot = self.connection_slots.clone().acquire_owned() => slot?,
+        };
         blocking(move || {
+            check_cancelled(&cancel)?;
             let mut conn = pool.acquire().map_err(connect_error)?;
             let result = conn
                 .set_call_timeout(Some(timeout))
                 .map_err(oracle_error)
-                .and_then(|()| work(&conn));
+                .and_then(|()| check_cancelled(&cancel))
+                .and_then(|()| work(&conn, &cancel));
+            // end_request rolls back any open transaction (EXPLAIN PLAN,
+            // SELECT FOR UPDATE); the pool discards failed returns.
             let _ = conn.close();
             // Dropped once the connection is back: the pool handle so that if
             // the pool was closed meanwhile this last handle can close it, the
@@ -158,27 +147,34 @@ impl OracleAdapter {
         .await
     }
 
-    /// Runs a query on a connection of its own, its rows under the caps.
-    async fn query_rows(&self, sql: String, params: Vec<String>) -> Result<QueryResult> {
-        let mut collector = RowCollector::new(&self.cfg);
-        self.with_connection(move |conn| {
-            read_rows(conn, &sql, &params, &mut collector)?;
+    async fn query_rows(
+        &self,
+        sql: String,
+        params: Vec<String>,
+        mut collector: RowCollector,
+        cancel: CancellationToken,
+    ) -> Result<QueryResult> {
+        self.with_connection(cancel, move |conn, cancel| {
+            read_rows(conn, &sql, &params, &mut collector, cancel)?;
             Ok(collector.finish())
         })
         .await
     }
 
-    /// Runs catalog queries in order, each result under its key; a failing
-    /// one fails the whole call, prefixed with its key.
+    /// A single checkout for all sections, with independent row and byte caps.
     async fn sections(&self, sections: Vec<CatalogSection>) -> Result<SectionResult> {
-        let mut out = Vec::with_capacity(sections.len());
-        for s in sections {
-            match self.query_rows(s.q, s.args).await {
-                Ok(result) => out.push((s.key.to_owned(), result)),
-                Err(err) => bail!("{}: {}", s.key, error_message(&err)),
+        let cfg = self.cfg.clone();
+        self.with_connection(CancellationToken::new(), move |conn, cancel| {
+            let mut out = Vec::with_capacity(sections.len());
+            for s in sections {
+                let mut collector = RowCollector::new(&cfg);
+                read_rows(conn, &s.q, &s.args, &mut collector, cancel)
+                    .map_err(|err| anyhow!("{}: {}", s.key, error_message(&err)))?;
+                out.push((s.key.to_owned(), collector.finish()));
             }
-        }
-        Ok(SectionResult(out))
+            Ok(SectionResult(out))
+        })
+        .await
     }
 }
 
@@ -188,34 +184,94 @@ impl DbAdapter for OracleAdapter {
         &self.cfg
     }
 
-    async fn run_read(&self, sql: &str) -> Result<QueryResult> {
-        self.query_rows(sql.to_owned(), Vec::new()).await
-    }
-
-    /// The statement, then a commit, as oracle.ts's autoCommit: each write
-    /// commits on its own connection; separate calls never share a
-    /// transaction.
-    async fn run_write(&self, sql: &str) -> Result<QueryResult> {
-        let sql = sql.to_owned();
-        self.with_connection(move |conn| {
+    async fn execute(
+        &self,
+        sql: &str,
+        plan: &StatementPlan,
+        options: &ExecutionOptions,
+    ) -> Result<QueryResult> {
+        check_cancelled(&options.cancel)?;
+        let sql = statement_sql(sql).to_owned();
+        let cancel = options.cancel.child_token();
+        if !plan.writes {
+            if options.guarded() {
+                bail!("rows affected guards require a write");
+            }
+            let collector = RowCollector::for_query(&self.cfg, options);
+            return self.query_rows(sql, vec![], collector, cancel).await;
+        }
+        if plan.returns_rows {
+            bail!("Oracle RETURNING is not supported");
+        }
+        let secondary_write = plan.has_secondary_write;
+        if secondary_write && options.guarded() {
+            bail!("cannot guard an Oracle statement with secondary writes");
+        }
+        let options = ExecutionOptions {
+            cancel: cancel.clone(),
+            ..options.clone()
+        };
+        self.with_connection(cancel, move |conn, cancel| {
             let mut statement = conn
                 .statement(&sql)
                 .and_then(|builder| builder.build())
                 .map_err(oracle_error)?;
-            let executed = statement.execute(&[]).map_err(oracle_error)?;
-            conn.commit().map_err(oracle_error)?;
-            Ok(affected_result(rows_affected(
-                statement.is_query(),
-                statement.is_plsql(),
-                executed.rows_affected(),
-            )))
+            if statement.is_dml_returning() {
+                bail!("Oracle RETURNING is not supported");
+            }
+            // DDL can commit implicitly and PL/SQL can control its own
+            // transaction. Only DML supplies a count we can guard safely.
+            if !statement.is_dml() {
+                bail!("Oracle writes require a DML statement");
+            }
+            check_cancelled(cancel)?;
+            let affected = statement
+                .execute(&[])
+                .map(|r| r.rows_affected())
+                .map_err(oracle_error);
+            let mut result = finish_write(
+                affected,
+                &options,
+                || conn.commit().map_err(oracle_error),
+                || conn.rollback().map_err(oracle_error),
+            )?;
+            if secondary_write {
+                result.rows_affected = None;
+            }
+            Ok(result)
         })
         .await
     }
 
+    async fn list_schemas(&self) -> Result<QueryResult> {
+        self.query_rows(
+            SCHEMAS_SQL.to_owned(),
+            vec![],
+            RowCollector::new(&self.cfg),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn relationships(&self) -> Result<QueryResult> {
+        self.query_rows(
+            foreign_keys_sql(""),
+            vec![],
+            RowCollector::new(&self.cfg),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
     async fn list_tables(&self, schema: &str) -> Result<QueryResult> {
-        let (q, args) = list_tables_query(schema);
-        self.query_rows(q.to_owned(), args).await
+        let tables = tables_section(schema, TableFilter::All);
+        self.query_rows(
+            tables.q,
+            tables.args,
+            RowCollector::new(&self.cfg),
+            CancellationToken::new(),
+        )
+        .await
     }
 
     async fn describe_table(&self, table: &str, schema: &str) -> Result<SectionResult> {
@@ -239,13 +295,13 @@ impl DbAdapter for OracleAdapter {
     /// those rows are session-private: both statements run on the same
     /// connection.
     async fn explain(&self, sql: &str) -> Result<QueryResult> {
-        let explain = format!("EXPLAIN PLAN FOR {sql}");
+        let explain = format!("EXPLAIN PLAN FOR {}", statement_sql(sql));
         let mut collector = RowCollector::new(&self.cfg);
-        self.with_connection(move |conn| {
+        self.with_connection(CancellationToken::new(), move |conn, cancel| {
             let planned = conn
                 .execute(&explain, &[])
                 .map_err(oracle_error)
-                .and_then(|_| read_rows(conn, PLAN_SQL, &[], &mut collector));
+                .and_then(|_| read_rows(conn, PLAN_SQL, &[], &mut collector, cancel));
             match planned {
                 Ok(()) => Ok(collector.finish()),
                 Err(err) => Err(anyhow!(explain_hint(&error_message(&err)))),
@@ -255,10 +311,11 @@ impl DbAdapter for OracleAdapter {
     }
 
     async fn probe(&self) -> Result<String> {
-        self.with_connection(|conn| {
+        self.with_connection(CancellationToken::new(), |conn, cancel| {
             if let Some(banner) = version_banner(conn) {
                 return Ok(banner);
             }
+            check_cancelled(cancel)?;
             conn.query("SELECT 1 FROM DUAL", &[])
                 .map_err(oracle_error)?;
             Ok("oracle (version not readable by this user)".to_owned())
@@ -266,9 +323,7 @@ impl DbAdapter for OracleAdapter {
         .await
     }
 
-    /// Closes the pool once no call is using it: now, or when the last call
-    /// still running ends. oracle.ts closed it at once (`close(0)`); the
-    /// crate cannot close a pool whose connections are busy.
+    /// Close the pool after the last active checkout returns.
     async fn close(&self) {
         let pool = self
             .pool
@@ -295,22 +350,67 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| anyhow!("{err}"))?
 }
 
-/// Runs a query and reads its rows into the collector until a cap is hit.
-/// At most one row past the row cap is fetched, in one round trip when the
-/// cap allows, as node-oracledb's maxRows fetched.
+/// Oracle SQL sent via the driver omits the SQL*Plus terminator.
+fn statement_sql(sql: &str) -> &str {
+    sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace())
+}
+
+fn check_cancelled(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        bail!("Oracle request cancelled");
+    }
+    Ok(())
+}
+
+/// The guard and commit must run in the same blocking task as the DML.
+/// After a failed commit a rollback cannot prove what the server persisted.
+fn finish_write(
+    affected: Result<u64>,
+    options: &ExecutionOptions,
+    commit: impl FnOnce() -> Result<()>,
+    rollback: impl FnOnce() -> Result<()>,
+) -> Result<QueryResult> {
+    let checked = affected.and_then(|count| {
+        options.check_affected(Some(count))?;
+        Ok(count)
+    });
+    match checked {
+        Ok(count) => {
+            commit().map_err(|err| {
+                anyhow!(
+                    "Oracle commit failed; write outcome unknown, verify before retrying: {err}"
+                )
+            })?;
+            Ok(affected_result(Some(count)))
+        }
+        Err(err) => {
+            if let Err(rollback_err) = rollback() {
+                bail!("{err}; Oracle rollback failed: {rollback_err}");
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Consume at most one row past the cap, in bounded batches.
 fn read_rows(
     conn: &Connection,
     sql: &str,
     params: &[String],
     collector: &mut RowCollector,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let batch = fetch_rows(collector.read_size());
     let binds: Vec<&dyn ToDbValue> = params.iter().map(|p| p as &dyn ToDbValue).collect();
-    let cursor = conn
+    let statement = conn
         .statement(sql)
         .and_then(|builder| builder.fetch_array_size(batch).prefetch_rows(batch).build())
-        .and_then(|statement| statement.query(&binds))
         .map_err(oracle_error)?;
+    if !statement.is_query() {
+        bail!("Oracle read requires a query");
+    }
+    check_cancelled(cancel)?;
+    let mut cursor = statement.query(&binds).map_err(oracle_error)?;
     let names: Vec<String> = cursor
         .columns()
         .iter()
@@ -323,28 +423,29 @@ fn read_rows(
         .collect();
     let names = unique_column_names(&names);
     collector.set_columns(names.clone());
-    for row in cursor {
+    loop {
+        check_cancelled(cancel)?;
+        let Some(row) = cursor.next() else {
+            break;
+        };
         let row = row.map_err(oracle_error)?;
-        let mut cells = Vec::with_capacity(names.len());
+        let mut cells = RawRow::with_capacity(names.len());
         for (index, (name, kind)) in names.iter().zip(&kinds).enumerate() {
-            cells.push((name.clone(), cell(&row, index, kind).map_err(oracle_error)?));
+            cells.insert(name.clone(), cell(&row, index, kind).map_err(oracle_error)?);
         }
-        if !collector.add(&RawRow::last_wins(cells)) {
+        if !collector.add(&cells) {
             break;
         }
     }
     Ok(())
 }
 
-/// Rows asked for per fetch: the read size, so a capped read takes one round
-/// trip, but at most [`MAX_FETCH_ROWS`], so a cap of i32::MAX or more (an
-/// "unlimited" DB_MAX_ROWS) reads in fetches Oracle accepts.
+/// Clamp before narrowing, even for an effectively unlimited DB_MAX_ROWS.
 fn fetch_rows(read_size: usize) -> u32 {
-    u32::try_from(read_size).map_or(MAX_FETCH_ROWS, |n| n.min(MAX_FETCH_ROWS))
+    read_size.clamp(1, MAX_FETCH_ROWS as usize) as u32
 }
 
-/// A column value as node-oracledb read it, by the column's kind; NULL is
-/// [`Cell::Null`] whatever the type.
+/// Decode by column kind, preserving SQL NULL for every type.
 fn cell(row: &Row, index: usize, kind: &OracleKind) -> Result<Cell, oracledb::Error> {
     fn read<'a, T: FromDbValue<'a>>(
         row: &'a Row,
@@ -358,14 +459,7 @@ fn cell(row: &Row, index: usize, kind: &OracleKind) -> Result<Cell, oracledb::Er
         OracleKind::BinaryFloat => read(row, index, |x: f32| Cell::Number(x.into())),
         OracleKind::BinaryDouble => read(row, index, Cell::Number),
         OracleKind::Text => read(row, index, Cell::Text),
-        OracleKind::LocalDate => read(row, index, local_cell),
-        OracleKind::UtcDate => read(row, index, |t: OracleTimestamp| {
-            if t.is_utc() {
-                utc_cell(t)
-            } else {
-                local_cell(t)
-            }
-        }),
+        OracleKind::Timestamp => read(row, index, timestamp_cell),
         OracleKind::Bytes => read(row, index, Cell::Bytes),
         OracleKind::Boolean => read(row, index, Cell::Bool),
         OracleKind::Json => read(row, index, json_cell),
@@ -382,61 +476,34 @@ fn unsupported(type_name: &str) -> Cell {
     Cell::Text(format!("<unsupported type {type_name}>"))
 }
 
-/// A DATE or TIMESTAMP, read in local time.
-fn local_cell(t: OracleTimestamp) -> Cell {
-    local_date_cell(
-        t.year().into(),
-        t.month().into(),
-        t.day().into(),
-        t.hour().into(),
-        t.minute().into(),
-        t.second().into(),
-        t.nanoseconds(),
-    )
-}
-
-/// A TIMESTAMP WITH (LOCAL) TIME ZONE, whose fields are in UTC.
-fn utc_cell(t: OracleTimestamp) -> Cell {
-    utc_date_cell(
-        t.year().into(),
-        t.month().into(),
-        t.day().into(),
-        t.hour().into(),
-        t.minute().into(),
-        t.second().into(),
-        t.nanoseconds(),
-    )
-}
-
-/// A JSON column's value as node-oracledb decoded it from OSON. A string,
-/// binary or date at the top is the JS string, Buffer or Date that
-/// normalize then capped or converted; anything else is already JSON.
+/// Top-level OSON strings, bytes and timestamps use the same conversion and
+/// preview limits as their standalone counterparts.
 fn json_cell(value: JsonValue) -> Cell {
     match value {
         JsonValue::String(s) => Cell::Text(s),
         JsonValue::Raw(bytes) => Cell::Bytes(bytes),
-        JsonValue::Timestamp(t) => local_cell(t),
+        JsonValue::Timestamp(t) => timestamp_cell(t),
         other => Cell::Json(json_value(other)),
     }
 }
 
-/// What JSON.stringify wrote of the JavaScript value node-oracledb decoded
-/// from OSON: numbers through parseFloat, dates as local Dates, binary as a
-/// Buffer, a JSON id as its hex (JsonId's toJSON). Intervals and vectors
-/// become a placeholder. node-oracledb kept an object's fields in their
-/// stored order, which the crate's hash map loses, so they come in name
-/// order instead (array-index names first, as JavaScript orders them).
+/// Keep OSON decimals exact using the shared JSON number policy. The driver
+/// returns objects in hash maps, so sort by field name for stable output.
 fn json_value(value: JsonValue) -> Value {
     match value {
         JsonValue::Null => Value::Null,
         JsonValue::Boolean(b) => Value::Bool(b),
-        // JSON documents keep JavaScript numbers, as Postgres json/jsonb do;
-        // only NUMBER columns keep exact text.
-        JsonValue::Number(n) => raw_json(&parse_float_cell(&n.to_string())),
-        JsonValue::BinaryFloat(x) => js_number(x.into()),
-        JsonValue::BinaryDouble(x) => js_number(x),
+        JsonValue::Number(n) => {
+            let text = n.to_string();
+            match text.parse::<serde_json::Number>() {
+                Ok(n) => from_parsed_json(Value::Number(n)),
+                Err(_) => Value::String(text),
+            }
+        }
+        JsonValue::BinaryFloat(x) => float_value(x.into()),
+        JsonValue::BinaryDouble(x) => float_value(x),
         JsonValue::String(s) => Value::String(s),
-        JsonValue::Timestamp(t) => raw_json(&local_cell(t)),
+        JsonValue::Timestamp(t) => raw_json(&timestamp_cell(t)),
         JsonValue::Raw(bytes) => raw_json(&Cell::Bytes(bytes)),
         JsonValue::JsonId(bytes) => {
             Value::String(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -445,26 +512,16 @@ fn json_value(value: JsonValue) -> Value {
         JsonValue::JsonObject(fields) => {
             let mut fields: Vec<(String, JsonValue)> = fields.into_iter().collect();
             fields.sort_by(|(a, _), (b, _)| a.cmp(b));
-            let mut object = JsObject::default();
-            for (name, value) in fields {
-                object.set(&name, json_value(value));
-            }
-            object.into_value()
+            Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| (name, json_value(value)))
+                    .collect(),
+            )
         }
         JsonValue::IntervalDS(_) => raw_json(&unsupported(oracledb::DB_TYPE_INTERVAL_DS.name())),
         JsonValue::IntervalYM(_) => raw_json(&unsupported(oracledb::DB_TYPE_INTERVAL_YM.name())),
         JsonValue::Vector(_) => raw_json(&unsupported(oracledb::DB_TYPE_VECTOR.name())),
-    }
-}
-
-/// node-oracledb's rowsAffected for a statement run without a result set:
-/// none for a query (its rows went unread), only a non-zero count for
-/// PL/SQL, and the count, 0 included, for anything else.
-fn rows_affected(is_query: bool, is_plsql: bool, count: u64) -> Option<u64> {
-    if is_query || (is_plsql && count == 0) {
-        None
-    } else {
-        Some(count)
     }
 }
 
@@ -503,8 +560,7 @@ fn oracle_error(err: oracledb::Error) -> anyhow::Error {
     anyhow!(oracle_message(&err))
 }
 
-/// A failure to set up the pool or open a connection, with
-/// oracleConnectHint's explanations.
+/// Add connection hints to pool setup and checkout errors.
 fn connect_error(err: oracledb::Error) -> anyhow::Error {
     anyhow!(connect_hint(
         &oracle_message(&err),
@@ -512,7 +568,13 @@ fn connect_error(err: oracledb::Error) -> anyhow::Error {
     ))
 }
 
-// --- catalog SQL, as oracle.ts wrote it -------------------------------------
+// --- catalog SQL ----------------------------------------------------------
+
+const SCHEMAS_SQL: &str =
+    "SELECT owner AS schema_name, CASE WHEN owner = USER THEN 1 ELSE 0 END AS is_default
+    FROM (SELECT owner FROM all_objects WHERE object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
+          UNION SELECT USER AS owner FROM dual)
+    ORDER BY is_default DESC, owner";
 
 /// One catalog query: the section it fills, its SQL and its parameters.
 #[derive(Debug, PartialEq)]
@@ -530,120 +592,134 @@ fn section(key: &'static str, q: &str, args: &[&str]) -> CatalogSection {
     }
 }
 
-/// all_objects/user_objects covers tables and views in one query.
-/// Materialised views are deliberately excluded.
-fn list_tables_query(schema: &str) -> (&'static str, Vec<String>) {
-    if !schema.is_empty() {
-        return (
-            "SELECT owner AS table_schema, object_name AS table_name, CASE object_type WHEN 'TABLE' THEN 'BASE TABLE' ELSE 'VIEW' END AS table_type FROM all_objects WHERE object_type IN ('TABLE', 'VIEW') AND owner = :1 ORDER BY object_name",
-            vec![schema.to_uppercase()],
-        );
-    }
-    (
-        "SELECT USER AS table_schema, object_name AS table_name, CASE object_type WHEN 'TABLE' THEN 'BASE TABLE' ELSE 'VIEW' END AS table_type FROM user_objects WHERE object_type IN ('TABLE', 'VIEW') ORDER BY object_name",
-        Vec::new(),
-    )
+enum TableFilter<'a> {
+    All,
+    Search(&'a str),
+    Exact(&'a str),
+}
+
+/// Oracle treats an empty string bind as NULL, so NVL(:1, USER) scopes
+/// every unqualified lookup to this account. A materialized view can have
+/// both a TABLE and a MATERIALIZED VIEW entry; group before joining stats.
+fn tables_section(schema: &str, filter: TableFilter<'_>) -> CatalogSection {
+    let mut args = vec![schema.to_uppercase()];
+    let (key, predicate) = match filter {
+        TableFilter::All => ("tables", ""),
+        TableFilter::Search(pattern) => {
+            args.push(pattern.to_owned());
+            (
+                "tables",
+                "AND LOWER(object_name) LIKE '%' || LOWER(:2) || '%'",
+            )
+        }
+        TableFilter::Exact(table) => {
+            args.push(table.to_owned());
+            ("table", "AND object_name = :2")
+        }
+    };
+    let q = format!(
+        r#"SELECT o.owner AS table_schema, o.object_name AS table_name, o.table_type,
+               t.num_rows AS estimated_rows, tc.comments AS "COMMENT"
+        FROM (
+            SELECT owner, object_name,
+                   CASE WHEN COUNT(CASE WHEN object_type = 'MATERIALIZED VIEW' THEN 1 END) > 0
+                        THEN 'MATERIALIZED VIEW'
+                        WHEN MAX(object_type) = 'VIEW' THEN 'VIEW' ELSE 'BASE TABLE' END AS table_type
+            FROM all_objects WHERE owner = NVL(:1, USER)
+                AND object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW') {predicate}
+            GROUP BY owner, object_name
+        ) o
+        LEFT JOIN all_tables t ON t.owner = o.owner AND t.table_name = o.object_name
+        LEFT JOIN all_tab_comments tc ON tc.owner = o.owner AND tc.table_name = o.object_name
+        ORDER BY o.object_name"#
+    );
+    CatalogSection { key, q, args }
 }
 
 fn oracle_search(pattern: &str, kind: &str, schema: &str) -> Vec<CatalogSection> {
     let owner = schema.to_uppercase();
     let mut secs = Vec::new();
     if kind.is_empty() || kind == "table" {
-        secs.push(if !schema.is_empty() {
-            section(
-                "tables",
-                "SELECT owner AS table_schema, object_name AS table_name, CASE object_type WHEN 'TABLE' THEN 'BASE TABLE' ELSE 'VIEW' END AS table_type FROM all_objects WHERE object_type IN ('TABLE', 'VIEW') AND LOWER(object_name) LIKE '%' || LOWER(:1) || '%' AND owner = :2 ORDER BY owner, object_name",
-                &[pattern, &owner],
-            )
-        } else {
-            section(
-                "tables",
-                "SELECT USER AS table_schema, object_name AS table_name, CASE object_type WHEN 'TABLE' THEN 'BASE TABLE' ELSE 'VIEW' END AS table_type FROM user_objects WHERE object_type IN ('TABLE', 'VIEW') AND LOWER(object_name) LIKE '%' || LOWER(:1) || '%' ORDER BY object_name",
-                &[pattern],
-            )
-        });
+        secs.push(tables_section(schema, TableFilter::Search(pattern)));
     }
     if kind.is_empty() || kind == "column" {
-        secs.push(if !schema.is_empty() {
-            section(
-                "columns",
-                "SELECT owner AS table_schema, table_name, column_name, data_type FROM all_tab_columns WHERE LOWER(column_name) LIKE '%' || LOWER(:1) || '%' AND owner = :2 ORDER BY owner, table_name, column_id",
-                &[pattern, &owner],
-            )
-        } else {
-            section(
-                "columns",
-                "SELECT USER AS table_schema, table_name, column_name, data_type FROM user_tab_columns WHERE LOWER(column_name) LIKE '%' || LOWER(:1) || '%' ORDER BY table_name, column_id",
-                &[pattern],
-            )
-        });
+        secs.push(section(
+            "columns",
+            "SELECT owner AS table_schema, table_name, column_name, data_type
+             FROM all_tab_columns WHERE owner = NVL(:1, USER)
+                AND LOWER(column_name) LIKE '%' || LOWER(:2) || '%' ORDER BY table_name, column_id",
+            &[&owner, pattern],
+        ));
     }
     secs
 }
 
-/// Expects table and schema already upper-cased. With no schema it uses the
-/// user_* views (the current user's objects), matching the list_tables
-/// convention; the referenced side of FK joins always uses all_* because a
-/// referenced constraint can belong to another owner.
-fn oracle_describe(table: &str, schema: &str) -> Vec<CatalogSection> {
-    if !schema.is_empty() {
-        let args = [table, schema];
-        return vec![
-            section(
-                "columns",
-                "SELECT column_name, data_type, nullable, data_length, data_precision, data_scale, data_default FROM all_tab_columns WHERE table_name = :1 AND owner = :2 ORDER BY column_id",
-                &args,
-            ),
-            section(
-                "constraints",
-                "SELECT ac.constraint_name, ac.constraint_type, acc.column_name, acc.position FROM all_constraints ac JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name WHERE ac.table_name = :1 AND ac.constraint_type IN ('P', 'U') AND ac.owner = :2 ORDER BY ac.constraint_name, acc.position",
-                &args,
-            ),
-            section(
-                "foreign_keys",
-                "SELECT ac.constraint_name, ac.owner AS from_schema, ac.table_name AS from_table, acc.column_name, rc.owner AS ref_schema, rc.table_name AS ref_table, rcc.column_name AS ref_column FROM all_constraints ac JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name JOIN all_constraints rc ON rc.owner = ac.r_owner AND rc.constraint_name = ac.r_constraint_name JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name AND rcc.position = acc.position WHERE ac.constraint_type = 'R' AND ac.table_name = :1 AND ac.owner = :2 ORDER BY ac.constraint_name, acc.position",
-                &args,
-            ),
-            section(
-                "referenced_by",
-                "SELECT ac.constraint_name, ac.owner AS from_schema, ac.table_name AS from_table, acc.column_name, rcc.column_name AS ref_column FROM all_constraints rc JOIN all_constraints ac ON ac.r_owner = rc.owner AND ac.r_constraint_name = rc.constraint_name AND ac.constraint_type = 'R' JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name AND rcc.position = acc.position WHERE rc.table_name = :1 AND rc.owner = :2 ORDER BY ac.owner, ac.constraint_name, acc.position",
-                &args,
-            ),
-            section(
-                "indexes",
-                "SELECT ai.index_name, ai.uniqueness, aic.column_name, aic.column_position FROM all_indexes ai JOIN all_ind_columns aic ON aic.index_owner = ai.owner AND aic.index_name = ai.index_name WHERE ai.table_name = :1 AND ai.table_owner = :2 ORDER BY ai.index_name, aic.column_position",
-                &args,
-            ),
-        ];
-    }
+/// Both sides must be visible. Match by constraint owner as well as name,
+/// then by position to avoid a cross product for composite keys.
+fn foreign_keys_sql(filter: &str) -> String {
+    format!("SELECT ac.constraint_name, ac.owner AS from_schema, ac.table_name AS from_table,
+                    acc.column_name, rc.owner AS ref_schema, rc.table_name AS ref_table,
+                    rcc.column_name AS ref_column
+             FROM all_constraints ac
+             JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name
+             JOIN all_constraints rc ON rc.owner = ac.r_owner AND rc.constraint_name = ac.r_constraint_name
+             JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name
+                  AND rcc.position = acc.position
+             WHERE ac.constraint_type = 'R' {filter}
+             ORDER BY CASE WHEN ac.owner = USER THEN 0 ELSE 1 END, ac.owner, ac.constraint_name, acc.position")
+}
 
-    let args = [table];
+/// Expects table and schema already upper-cased. Only the requested end of
+/// a foreign key is owner-filtered: the other end may be in another schema.
+fn oracle_describe(table: &str, schema: &str) -> Vec<CatalogSection> {
+    let args = [schema, table];
     vec![
         section(
             "columns",
-            "SELECT column_name, data_type, nullable, data_length, data_precision, data_scale, data_default FROM all_tab_columns WHERE table_name = :1 ORDER BY column_id",
+            r#"SELECT c.column_name, c.data_type, c.nullable, c.data_length, c.data_precision, c.data_scale,
+                      c.identity_column, cc.comments AS "COMMENT", c.data_default
+               FROM all_tab_columns c
+               LEFT JOIN all_col_comments cc ON cc.owner = c.owner AND cc.table_name = c.table_name
+                    AND cc.column_name = c.column_name
+               WHERE c.owner = NVL(:1, USER) AND c.table_name = :2 ORDER BY c.column_id"#,
             &args,
         ),
         section(
             "constraints",
-            "SELECT uc.constraint_name, uc.constraint_type, ucc.column_name, ucc.position FROM user_constraints uc JOIN user_cons_columns ucc ON ucc.constraint_name = uc.constraint_name WHERE uc.table_name = :1 AND uc.constraint_type IN ('P', 'U') ORDER BY uc.constraint_name, ucc.position",
+            "SELECT ac.constraint_name, ac.constraint_type, acc.column_name, acc.position
+             FROM all_constraints ac JOIN all_cons_columns acc
+               ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name
+             WHERE ac.owner = NVL(:1, USER) AND ac.table_name = :2 AND ac.constraint_type IN ('P', 'U')
+             ORDER BY ac.constraint_name, acc.position",
             &args,
         ),
         section(
             "foreign_keys",
-            "SELECT uc.constraint_name, USER AS from_schema, uc.table_name AS from_table, ucc.column_name, rc.owner AS ref_schema, rc.table_name AS ref_table, rcc.column_name AS ref_column FROM user_constraints uc JOIN user_cons_columns ucc ON ucc.constraint_name = uc.constraint_name JOIN all_constraints rc ON rc.owner = uc.r_owner AND rc.constraint_name = uc.r_constraint_name JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name AND rcc.position = ucc.position WHERE uc.constraint_type = 'R' AND uc.table_name = :1 ORDER BY uc.constraint_name, ucc.position",
+            &foreign_keys_sql("AND ac.owner = NVL(:1, USER) AND ac.table_name = :2"),
             &args,
         ),
         section(
             "referenced_by",
-            "SELECT ac.constraint_name, ac.owner AS from_schema, ac.table_name AS from_table, acc.column_name, rcc.column_name AS ref_column FROM all_constraints rc JOIN all_constraints ac ON ac.r_owner = rc.owner AND ac.r_constraint_name = rc.constraint_name AND ac.constraint_type = 'R' JOIN all_cons_columns acc ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name AND rcc.position = acc.position WHERE rc.table_name = :1 AND rc.owner = USER ORDER BY ac.owner, ac.constraint_name, acc.position",
+            &foreign_keys_sql("AND rc.owner = NVL(:1, USER) AND rc.table_name = :2"),
             &args,
         ),
         section(
             "indexes",
-            "SELECT ui.index_name, ui.uniqueness, uic.column_name, uic.column_position FROM user_indexes ui JOIN user_ind_columns uic ON uic.index_name = ui.index_name WHERE ui.table_name = :1 ORDER BY ui.index_name, uic.column_position",
+            "SELECT ai.index_name, ai.uniqueness, aic.column_name, aic.column_position
+             FROM all_indexes ai JOIN all_ind_columns aic
+               ON aic.index_owner = ai.owner AND aic.index_name = ai.index_name
+             WHERE ai.table_owner = NVL(:1, USER) AND ai.table_name = :2
+             ORDER BY ai.index_name, aic.column_position",
             &args,
         ),
+        section(
+            "checks",
+            "SELECT constraint_name, status, search_condition FROM all_constraints
+             WHERE owner = NVL(:1, USER) AND table_name = :2 AND constraint_type = 'C'
+             ORDER BY constraint_name",
+            &args,
+        ),
+        tables_section(schema, TableFilter::Exact(table)),
     ]
 }
 
@@ -652,12 +728,43 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
+    use oracledb::OracleTimestamp;
     use serde_json::json;
 
     use super::*;
     use crate::config::load_config;
     use crate::db::normalize::normalize;
     use crate::json::stringify_pretty;
+    use crate::permissions::Op;
+
+    fn options() -> ExecutionOptions {
+        ExecutionOptions {
+            compact: false,
+            expected_rows_affected: None,
+            max_rows_affected: None,
+            max_rows: usize::MAX,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    fn plan(op: Op) -> StatementPlan {
+        StatementPlan {
+            ops: vec![op],
+            writes: op != Op::Read,
+            returns_rows: op == Op::Read,
+            has_secondary_write: false,
+        }
+    }
+
+    impl OracleAdapter {
+        async fn run_read(&self, sql: &str) -> Result<QueryResult> {
+            self.execute(sql, &plan(Op::Read), &options()).await
+        }
+
+        async fn run_write(&self, sql: &str) -> Result<QueryResult> {
+            self.execute(sql, &plan(Op::Update), &options()).await
+        }
+    }
 
     /// An oracle config from DB_* variables on top of a minimal DSN setup.
     fn cfg_with(env: &[(&str, &str)]) -> ResolvedConfig {
@@ -677,45 +784,71 @@ mod tests {
     }
 
     #[test]
-    fn list_tables_reads_the_users_objects_or_an_upper_cased_owners() {
-        let (q, args) = list_tables_query("");
-        assert!(q.contains(" FROM user_objects "), "{q}");
-        assert!(args.is_empty());
-        let (q, args) = list_tables_query("smoke");
-        assert!(
-            q.contains(" FROM all_objects ") && q.contains("owner = :1"),
-            "{q}"
-        );
-        assert_eq!(args, ["SMOKE"]);
+    fn list_tables_scopes_and_groups_materialized_views_before_joining_stats() {
+        let own = tables_section("", TableFilter::All);
+        assert_eq!(own.args, [""]);
+        assert!(own.q.contains("owner = NVL(:1, USER)"));
+        assert!(own.q.contains("MATERIALIZED VIEW"));
+        assert!(own.q.contains("GROUP BY owner, object_name"));
+        assert!(own.q.contains("num_rows AS estimated_rows"));
+        assert!(own.q.contains("all_tab_comments"));
+        assert_eq!(tables_section("smoke", TableFilter::All).args, ["SMOKE"]);
+        assert!(SCHEMAS_SQL.contains("FROM all_objects"));
     }
 
     #[test]
-    fn describe_runs_oracle_ts_sections_in_order() {
+    fn relationships_pair_visible_columns_by_owner_and_position() {
+        let sql = foreign_keys_sql("");
+        assert!(!sql.contains(":1"));
+        for field in [
+            "ac.constraint_name",
+            "AS from_schema",
+            "AS from_table",
+            "acc.column_name",
+            "AS ref_schema",
+            "AS ref_table",
+            "AS ref_column",
+        ] {
+            assert!(sql.contains(field), "{field}");
+        }
+        assert!(sql.contains("rc.owner = ac.r_owner"));
+        assert!(sql.contains("rcc.position = acc.position"));
+        assert!(sql.contains("ac.constraint_type = 'R'"));
+    }
+
+    #[test]
+    fn describe_scopes_all_sections_to_the_requested_table() {
         let order = [
             "columns",
             "constraints",
             "foreign_keys",
             "referenced_by",
             "indexes",
+            "checks",
+            "table",
         ];
         let own = oracle_describe("GADGETS", "");
         assert_eq!(keys(&own), order);
-        assert!(own.iter().all(|s| s.args == ["GADGETS"]));
-        assert!(own[1].q.contains(" FROM user_constraints "), "{}", own[1].q);
-        assert!(own[4].q.contains(" FROM user_indexes "), "{}", own[4].q);
-        assert!(own[3].q.contains("rc.owner = USER"), "{}", own[3].q);
+        assert!(own.iter().all(|s| s.args == ["", "GADGETS"]
+            && s.q.contains("owner = NVL(:1, USER)")
+            && s.q.contains("= :2")));
+        assert!(own[0].q.contains("c.owner = NVL(:1, USER)"));
+        assert!(own[0].q.contains("c.identity_column"));
+        assert!(own[0].q.contains("all_col_comments"));
+        assert!(own[2].q.contains("ac.owner = NVL(:1, USER)"));
+        assert!(own[3].q.contains("rc.owner = NVL(:1, USER)"));
+        assert!(own[5].q.contains("search_condition"));
 
         let owned = oracle_describe("GADGETS", "SMOKE");
         assert_eq!(keys(&owned), order);
-        assert!(owned.iter().all(|s| s.args == ["GADGETS", "SMOKE"]));
-        assert!(owned.iter().all(|s| !s.q.contains("user_")));
+        assert!(owned.iter().all(|s| s.args == ["SMOKE", "GADGETS"]));
     }
 
     #[test]
     fn search_upper_cases_the_schema_but_not_the_pattern() {
         let both = oracle_search("Wid", "", "smoke");
         assert_eq!(keys(&both), ["tables", "columns"]);
-        assert!(both.iter().all(|s| s.args == ["Wid", "SMOKE"]));
+        assert!(both.iter().all(|s| s.args == ["SMOKE", "Wid"]));
         assert!(both[0].q.contains(" FROM all_objects "), "{}", both[0].q);
         assert!(
             both[1].q.contains(" FROM all_tab_columns "),
@@ -725,49 +858,89 @@ mod tests {
 
         let tables = oracle_search("Wid", "table", "");
         assert_eq!(keys(&tables), ["tables"]);
-        assert_eq!(tables[0].args, ["Wid"]);
-        assert!(
-            tables[0].q.contains(" FROM user_objects "),
-            "{}",
-            tables[0].q
-        );
+        assert_eq!(tables[0].args, ["", "Wid"]);
+        assert!(tables[0].q.contains("owner = NVL(:1, USER)"));
 
         let columns = oracle_search("Wid", "column", "");
         assert_eq!(keys(&columns), ["columns"]);
-        assert!(
-            columns[0].q.contains(" FROM user_tab_columns "),
-            "{}",
-            columns[0].q
-        );
+        assert_eq!(columns[0].args, ["", "Wid"]);
+        assert!(columns[0].q.contains("owner = NVL(:1, USER)"));
 
         assert!(oracle_search("Wid", "view", "").is_empty());
     }
 
     #[test]
-    fn a_fetch_asks_for_the_read_size_but_never_more_than_oracle_accepts() {
-        let read_size =
-            |max_rows: &str| RowCollector::new(&cfg_with(&[("DB_MAX_ROWS", max_rows)])).read_size();
-        assert_eq!(fetch_rows(read_size("500")), 501);
-        assert_eq!(fetch_rows(read_size("2147483646")), 2_147_483_647);
-        for max_rows in [
-            "2147483647",
-            "3000000000",
-            "4294967295",
-            "5000000000",
-            "18446744073709551615",
-        ] {
-            assert_eq!(fetch_rows(read_size(max_rows)), 2_147_483_647, "{max_rows}");
-        }
+    fn prefetch_and_array_sizes_are_bounded_independently_of_the_row_limit() {
+        assert_eq!(fetch_rows(RowCollector::with_caps(5, 0, 0).read_size()), 6);
+        assert_eq!(fetch_rows(100), 100);
+        assert_eq!(fetch_rows(501), 100);
+        assert_eq!(fetch_rows(usize::MAX), 100);
     }
 
     #[test]
-    fn rows_affected_is_node_oracledbs() {
-        assert_eq!(rows_affected(false, false, 3), Some(3));
-        // DDL reports 0 rows.
-        assert_eq!(rows_affected(false, false, 0), Some(0));
-        assert_eq!(rows_affected(false, true, 0), None);
-        assert_eq!(rows_affected(false, true, 1), Some(1));
-        assert_eq!(rows_affected(true, false, 5), None);
+    fn removes_sql_terminators_without_changing_a_literal() {
+        assert_eq!(
+            statement_sql("SELECT ';' FROM dual; ;\n"),
+            "SELECT ';' FROM dual"
+        );
+        assert_eq!(statement_sql("UPDATE t SET v=';'"), "UPDATE t SET v=';'");
+    }
+
+    #[test]
+    fn guards_and_cancellation_roll_back_instead_of_committing() {
+        let mut opts = options();
+        opts.expected_rows_affected = Some(1);
+        let mut rollbacks = 0;
+        let mut reject = |affected, opts: &ExecutionOptions| {
+            finish_write(
+                affected,
+                opts,
+                || panic!("committed"),
+                || {
+                    rollbacks += 1;
+                    Ok(())
+                },
+            )
+            .unwrap_err()
+        };
+        reject(Ok(0), &opts);
+        opts.expected_rows_affected = None;
+        opts.max_rows_affected = Some(1);
+        reject(Ok(2), &opts);
+        reject(Err(anyhow!("execution failed")), &opts);
+        opts.cancel.cancel();
+        assert!(reject(Ok(1), &opts).to_string().contains("cancelled"));
+        assert_eq!(rollbacks, 4);
+    }
+
+    #[test]
+    fn guarded_zero_is_a_count_and_commit_failure_is_uncertain() {
+        let opts = ExecutionOptions {
+            expected_rows_affected: Some(0),
+            ..options()
+        };
+        let mut committed = false;
+        let result = finish_write(
+            Ok(0),
+            &opts,
+            || {
+                committed = true;
+                Ok(())
+            },
+            || panic!("rolled back"),
+        )
+        .unwrap();
+        assert!(committed);
+        assert_eq!(result.rows_affected, Some(0));
+        let err = finish_write(
+            Ok(0),
+            &opts,
+            || bail!("disconnected"),
+            || panic!("rolled back"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("outcome unknown"), "{err}");
+        assert!(err.to_string().contains("disconnected"));
     }
 
     fn number(text: &str) -> JsonValue {
@@ -775,7 +948,7 @@ mod tests {
     }
 
     #[test]
-    fn json_object_fields_come_in_name_order_array_indexes_first() {
+    fn json_object_fields_come_in_name_order() {
         let object = JsonValue::JsonObject(HashMap::from([
             ("b".to_owned(), number("1")),
             ("a".to_owned(), number("2")),
@@ -787,12 +960,12 @@ mod tests {
         // The same order on every run, though not the stored one.
         assert_eq!(
             stringify_pretty(&json_value(object)),
-            "{\n  \"2\": 5,\n  \"10\": 4,\n  \"a\": 2,\n  \"b\": 1,\n  \"name\": 6,\n  \"zz\": 3\n}"
+            "{\n  \"10\": 4,\n  \"2\": 5,\n  \"a\": 2,\n  \"b\": 1,\n  \"name\": 6,\n  \"zz\": 3\n}"
         );
     }
 
     #[test]
-    fn json_values_are_what_json_stringify_wrote_of_node_oracledbs() {
+    fn json_arrays_preserve_precision_and_use_shared_binary_format() {
         let t = OracleTimestamp::new_timestamp(2026, 7, 29, 12, 34, 56, 789_123_456);
         let value = JsonValue::JsonArray(vec![
             JsonValue::Null,
@@ -807,34 +980,37 @@ mod tests {
             JsonValue::Timestamp(t),
             JsonValue::IntervalYM(oracledb::OracleIntervalYM::new(1, 2)),
         ]);
-        let date = raw_json(&local_date_cell(2026, 7, 29, 12, 34, 56, 789_123_456));
         assert_eq!(
             json_value(value),
             json!([
                 null,
                 true,
                 1.5,
-                12345678901234567000.0,
+                "12345678901234567890",
                 1.100000023841858,
                 2.25,
                 "s",
-                {"type": "Buffer", "data": [104, 105]},
+                "0x6869",
                 "ab01",
-                date,
+                "2026-07-29T12:34:56.789123456",
                 "<unsupported type DB_TYPE_INTERVAL_YM>"
             ])
         );
     }
 
     #[test]
-    fn a_json_document_number_past_15_digits_stays_a_json_number() {
+    fn json_numbers_never_pass_through_a_double() {
+        for text in [
+            "9007199254740993",
+            "123456789123456000",
+            "10000000000000000000",
+            "0.1234567890123456789",
+        ] {
+            assert_eq!(json_cell(number(text)), Cell::Json(json!(text)));
+        }
         assert_eq!(
-            json_value(number("9007199254740993")),
-            json!(9_007_199_254_740_992u64)
-        );
-        assert_eq!(
-            json_cell(number("12345678901234567890")),
-            Cell::Json(json!(12_345_678_901_234_567_000.0))
+            json_value(number("9007199254740991")),
+            json!(9_007_199_254_740_991u64)
         );
     }
 
@@ -851,7 +1027,10 @@ mod tests {
             Cell::Bytes(b"hi".to_vec())
         );
         let t = OracleTimestamp::new_utc_timestamp(2026, 7, 29, 12, 34, 56, 0);
-        assert_eq!(json_cell(JsonValue::Timestamp(t)), local_cell(t));
+        assert_eq!(
+            json_cell(JsonValue::Timestamp(t)),
+            Cell::Text("2026-07-29T12:34:56Z".to_owned())
+        );
         assert_eq!(json_cell(number("7")), Cell::Json(json!(7)));
         assert_eq!(json_cell(JsonValue::Null), Cell::Json(Value::Null));
     }
@@ -897,11 +1076,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_creates_the_pool_without_connecting_and_close_ends_it() {
-        // Nothing listens on port 1, and no connection is attempted.
-        let db = OracleAdapter::open(cfg_with(&[]), "oracle://u:p@127.0.0.1:1/svc")
+    async fn cancellation_and_returning_are_rejected_before_checkout() {
+        let db = OracleAdapter {
+            cfg: cfg_with(&[]),
+            pool: Mutex::new(None),
+            connection_slots: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        };
+        let mut write = plan(Op::Delete);
+        let opts = options();
+        opts.cancel.cancel();
+        let err = db
+            .execute("DELETE FROM t WHERE id = 1", &write, &opts)
             .await
-            .unwrap();
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        write.returns_rows = true;
+        let err = db
+            .execute(
+                "DELETE FROM t WHERE id = 1 RETURNING id INTO :1",
+                &write,
+                &options(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("RETURNING"), "{err}");
         db.close().await;
         let err = db.run_read("SELECT 1 FROM DUAL").await.unwrap_err();
         assert_eq!(err.to_string(), "pool is not open");
@@ -943,9 +1141,6 @@ mod tests {
         stringify_pretty(&serde_json::to_value(result).unwrap())
     }
 
-    /// The TypeScript build's output for this read on the R-ORA table.
-    const WIDGETS_JSON: &str = "{\n  \"columns\": [\n    \"ID\",\n    \"NAME\"\n  ],\n  \"rows\": [\n    {\n      \"ID\": 1,\n      \"NAME\": \"one\"\n    },\n    {\n      \"ID\": 2,\n      \"NAME\": \"two\"\n    }\n  ],\n  \"row_count\": 2\n}";
-
     async fn assert_still_serves(db: &OracleAdapter) {
         let read = db.run_read("SELECT 7 AS n FROM dual").await.unwrap();
         assert_eq!(read.rows, [json!({"N": 7})]);
@@ -962,33 +1157,64 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
-    async fn live_open_does_not_authenticate_and_a_call_reports_the_login_error() {
+    async fn live_open_reports_the_login_error() {
         let dsn = live_dsn().replacen(":smoke@", ":wrong@", 1);
-        let db = OracleAdapter::open(cfg_with(&[]), &dsn).await.unwrap();
-        let message = db.probe().await.unwrap_err().to_string();
+        let Err(err) = OracleAdapter::open(cfg_with(&[]), &dsn).await else {
+            panic!("opened with wrong credentials");
+        };
+        let message = err.to_string();
         assert!(message.contains("ORA-01017"), "{message}");
     }
 
     #[tokio::test]
     #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
-    async fn live_a_call_fails_when_nothing_listens() {
-        let db = OracleAdapter::open(cfg_with(&[]), "oracle://u:p@127.0.0.1:1/svc")
-            .await
-            .unwrap();
-        let message = db.probe().await.unwrap_err().to_string();
+    async fn live_open_fails_when_nothing_listens() {
+        let Err(err) = OracleAdapter::open(cfg_with(&[]), "oracle://u:p@127.0.0.1:1/svc").await
+        else {
+            panic!("opened on port 1");
+        };
+        let message = err.to_string();
         assert!(message.contains("refused"), "{message}");
     }
 
     #[tokio::test]
     #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
-    async fn live_run_read_matches_the_typescript_build() {
+    async fn live_run_read_preserves_column_order_and_values() {
         let db = live(&[]).await;
         // Rows 1 and 2 only: another test inserts and deletes row 98.
         let result = db
-            .run_read("SELECT id, name FROM widgets WHERE id <= 2 ORDER BY id")
+            .run_read("SELECT id, name FROM widgets WHERE id <= 2 ORDER BY id;")
             .await
             .unwrap();
-        assert_eq!(pretty(&result), WIDGETS_JSON);
+        assert_eq!(result.columns.unwrap(), ["ID", "NAME"]);
+        assert_eq!(
+            result.rows,
+            [json!({"ID":1,"NAME":"one"}), json!({"ID":2,"NAME":"two"})]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
+    async fn live_wall_time_precision_and_per_call_limit() {
+        let db = live(&[]).await;
+        let opts = ExecutionOptions {
+            max_rows: 1,
+            ..options()
+        };
+        let result = db
+            .execute(
+                "SELECT DATE '0050-01-01' AS d, TIMESTAMP '2026-03-08 02:30:00.123456789' AS t
+             FROM dual CONNECT BY level <= 2;",
+                &plan(Op::Read),
+                &opts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.truncated, Some(true));
+        assert_eq!(
+            result.rows,
+            [json!({"D": "0050-01-01T00:00:00", "T": "2026-03-08T02:30:00.123456789"})]
+        );
     }
 
     #[tokio::test]
@@ -1020,7 +1246,14 @@ mod tests {
             .await
             .unwrap();
         let insert = db
-            .run_write("INSERT INTO widgets (id, name) VALUES (98, 'live')")
+            .execute(
+                "INSERT INTO widgets (id, name) VALUES (98, 'live');",
+                &plan(Op::Create),
+                &ExecutionOptions {
+                    expected_rows_affected: Some(1),
+                    ..options()
+                },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1033,6 +1266,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seen.rows, [json!({"NAME": "live"})]);
+        let mismatch = db
+            .execute(
+                "UPDATE widgets SET name = 'bad' WHERE id = 98",
+                &plan(Op::Update),
+                &ExecutionOptions {
+                    max_rows_affected: Some(0),
+                    ..options()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(mismatch.to_string().contains("maximum"), "{mismatch}");
+        let after = other
+            .run_read("SELECT name FROM widgets WHERE id = 98 FOR UPDATE NOWAIT")
+            .await
+            .unwrap();
+        assert_eq!(after.rows, seen.rows);
         let none = db
             .run_write("UPDATE widgets SET name = name WHERE id = -1")
             .await
@@ -1084,7 +1334,7 @@ mod tests {
     #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
     async fn live_explain_returns_the_plan_and_leaves_no_rows_behind() {
         let db = live(&[]).await;
-        let plan = db.explain("SELECT id FROM widgets").await.unwrap();
+        let plan = db.explain("SELECT id FROM widgets;").await.unwrap();
         assert_eq!(plan.columns, Some(vec!["PLAN_TABLE_OUTPUT".to_owned()]));
         assert!(plan.row_count > 0);
         let text: Vec<&str> = plan
@@ -1106,7 +1356,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
-    async fn live_explain_hints_at_plan_table_on_ora_00942() {
+    async fn live_explain_does_not_blame_plan_table_for_a_missing_table() {
         let db = live(&[]).await;
         let err = db
             .explain("SELECT * FROM no_such_widget")
@@ -1115,7 +1365,7 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("ORA-00942"), "{message}");
         assert!(
-            message.ends_with(" (PLAN_TABLE appears unavailable for this user; a DBA can create it via $ORACLE_HOME/rdbms/admin/utlxplan.sql)"),
+            !message.contains("PLAN_TABLE appears unavailable"),
             "{message}"
         );
     }
@@ -1133,7 +1383,9 @@ mod tests {
                 "constraints",
                 "foreign_keys",
                 "referenced_by",
-                "indexes"
+                "indexes",
+                "checks",
+                "table"
             ]
         );
         let columns: Vec<&Value> = own.0[0].1.rows.iter().map(|r| &r["COLUMN_NAME"]).collect();
@@ -1164,14 +1416,24 @@ mod tests {
     #[ignore = "needs Oracle: DB_MCP_TEST_ORACLE_DSN"]
     async fn live_list_and_search_the_catalog() {
         let db = live(&[]).await;
+        let schemas = db.list_schemas().await.unwrap();
+        assert_eq!(schemas.rows[0]["SCHEMA_NAME"], "SMOKE");
+        let edges = db.relationships().await.unwrap();
+        assert!(edges.rows.iter().any(|r| r["FROM_SCHEMA"] == "SMOKE"
+            && r["FROM_TABLE"] == "GADGETS"
+            && r["COLUMN_NAME"] == "WIDGET_ID"
+            && r["REF_SCHEMA"] == "SMOKE"
+            && r["REF_TABLE"] == "WIDGETS"
+            && r["REF_COLUMN"] == "ID"));
         let tables = db.list_tables("").await.unwrap();
-        assert_eq!(
-            tables.rows,
-            [
-                json!({"TABLE_SCHEMA": "SMOKE", "TABLE_NAME": "GADGETS", "TABLE_TYPE": "BASE TABLE"}),
-                json!({"TABLE_SCHEMA": "SMOKE", "TABLE_NAME": "WIDGETS", "TABLE_TYPE": "BASE TABLE"}),
-            ]
-        );
+        assert_eq!(tables.rows.len(), 2);
+        for (row, name) in tables.rows.iter().zip(["GADGETS", "WIDGETS"]) {
+            assert_eq!(row["TABLE_SCHEMA"], "SMOKE");
+            assert_eq!(row["TABLE_NAME"], name);
+            assert_eq!(row["TABLE_TYPE"], "BASE TABLE");
+            assert!(row.get("ESTIMATED_ROWS").is_some());
+            assert!(row.get("COMMENT").is_some());
+        }
         assert_eq!(db.list_tables("smoke").await.unwrap().rows, tables.rows);
         let found = db.search_schema("wid", "column", "").await.unwrap();
         assert_eq!(found.0.len(), 1);
@@ -1189,9 +1451,8 @@ mod tests {
         // The container's CDB is the SID FREE; its root may refuse the
         // application user, which is still Oracle's answer, not a parse error.
         let dsn = live_dsn_at("/?SID=FREE");
-        let db = OracleAdapter::open(cfg_with(&[]), &dsn).await.unwrap();
-        match db.probe().await {
-            Ok(version) => assert!(version.contains("Oracle"), "{version}"),
+        match OracleAdapter::open(cfg_with(&[]), &dsn).await {
+            Ok(db) => assert!(db.probe().await.unwrap().contains("Oracle")),
             Err(err) => {
                 let message = err.to_string();
                 assert!(message.contains("ORA-"), "{message}");
@@ -1300,8 +1561,13 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let finished = runtime.block_on(async {
             let db = live(&[]).await;
-            let calls =
-                (0..3 * MAX_CONNECTIONS).map(|_| db.run_write("BEGIN DBMS_SESSION.SLEEP(1); END;"));
+            let calls = (0..3 * MAX_CONNECTIONS).map(|_| {
+                db.with_connection(CancellationToken::new(), |conn, _| {
+                    conn.execute("BEGIN DBMS_SESSION.SLEEP(1); END;", &[])
+                        .map_err(oracle_error)?;
+                    Ok(())
+                })
+            });
             let results = tokio::time::timeout(
                 Duration::from_secs(60),
                 futures_util::future::join_all(calls),

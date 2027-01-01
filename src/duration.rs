@@ -2,12 +2,10 @@
 //! project .mcp.json files ("30s", "1m30s", "500ms") keep working unchanged.
 //!
 //! Mirrors Go's time.ParseDuration: an optional sign, then one or more
-//! <number><unit> groups, where the number may carry a fraction. A bare "0" is
+//! `<number><unit>` groups, where the number may carry a fraction. A bare "0" is
 //! the one value allowed without a unit.
 
 use anyhow::{Result, bail};
-
-use crate::js::js_trim;
 
 /// How many milliseconds one of `unit` is, or `None` for an unknown unit.
 fn unit_ms(unit: &str) -> Option<f64> {
@@ -25,7 +23,7 @@ fn unit_ms(unit: &str) -> Option<f64> {
 
 /// Parses a Go duration string and returns it in milliseconds.
 pub fn parse_go_duration(input: &str) -> Result<f64> {
-    let s = js_trim(input);
+    let s = input.trim().trim_start_matches('\u{feff}');
     let b = s.as_bytes();
     if b.is_empty() {
         bail!("invalid duration \"{input}\"");
@@ -125,16 +123,10 @@ mod tests {
         }
     }
 
-    /// The input is trimmed the way JavaScript's trim() trims it: a leading
-    /// byte order mark goes, a trailing U+0085 NEXT LINE stays and so becomes
-    /// part of the unit.
     #[test]
-    fn trims_as_javascript_does() {
+    fn trims_whitespace_and_bom() {
         let got = parse_go_duration("\u{feff}30s").unwrap();
         assert!((got - 30_000.0).abs() < 1e-6, "got {got}");
-        assert_eq!(
-            parse_go_duration("30s\u{85}").unwrap_err().to_string(),
-            "unknown unit \"s\u{85}\" in duration \"30s\u{85}\""
-        );
+        assert_eq!(parse_go_duration("30s\u{85}").unwrap(), 30_000.0);
     }
 }

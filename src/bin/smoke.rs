@@ -1,386 +1,336 @@
-//! Integration harness: launches db-mcp over stdio as a real MCP client and
-//! exercises every tool against a live database. The port of smoke.ts.
-//!
-//!   smoke [path-to-db-mcp]
-//!
-//! The path defaults to the db-mcp binary next to this one, so
-//! `target/release/smoke` runs `target/release/db-mcp`. The child inherits
-//! the caller's DB_* environment and stderr. Set DB_DSN (or DB_DSN_CMD) to
-//! exercise the full-DSN path; otherwise use the discrete DB_HOST/DB_USER/
-//! DB_NAME fields.
-//!
-//! Prerequisites: a widgets(id, name) table and a connection granting
-//! read,create but NOT delete; the delete/drop steps assert denial.
+//! MCP client for scripts/live.sh. Only connect to that script's disposable
+//! loopback fixture; never inherit a project's DB_* settings or commands.
 
-use std::path::PathBuf;
-use std::process::{ExitCode, Stdio};
+use std::env;
+use std::process::Stdio;
+use std::time::Duration;
 
-use anyhow::{Context as _, Result};
-use db_mcp::cli::logger::Console;
-use db_mcp::js::{is_js_whitespace, utf16_len};
-use rmcp::ServiceExt as _;
-use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-    JsonObject,
-};
+use anyhow::{Context, Result, ensure};
+use rmcp::model::{CallToolRequestParams, ClientCapabilities, ClientConfig, Implementation};
 use rmcp::transport::TokioChildProcess;
-use serde_json::Value;
+use rmcp::{Peer, RoleClient, ServiceExt as _};
+use serde_json::{Value, json};
 use tokio::process::Command;
 
-struct Step {
-    label: &'static str,
-    tool: &'static str,
-    /// The tool's arguments, all of them strings.
-    args: &'static [(&'static str, &'static str)],
-    /// true => the permission gate is expected to deny it
-    want_err: bool,
-    /// Some => output must contain this substring, compared
-    /// case-insensitively because Oracle reports identifiers in upper case.
-    want_text: Option<&'static str>,
-    /// Extra structural check; returns a failure reason, or None when happy.
-    assert: Option<fn(&Value) -> Option<String>>,
+struct Fixture {
+    driver: &'static str,
+    schema: &'static str,
+    dsn: String,
+    token: String,
 }
 
-/// A plan, not the query's own rows. Each engine names its plan columns
-/// differently, but none of them returns the selected column, so if `id`
-/// comes back, the statement was executed instead of explained. That is
-/// exactly what SQL Server did until `explain` switched from `query` to
-/// `batch`.
-fn looks_like_a_plan(parsed: &Value) -> Option<String> {
-    let columns: Vec<&str> = parsed
-        .get("columns")
-        .and_then(Value::as_array)
-        .map(|columns| columns.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    if columns.is_empty() {
-        return Some("explain returned no columns".to_owned());
+impl Fixture {
+    fn parse(args: &[String]) -> Result<Self> {
+        let [engine, port, token] = args else {
+            anyhow::bail!("run scripts/live.sh postgres|oracle|sqlserver");
+        };
+        let port: std::num::NonZeroU16 = port.parse().context("invalid Docker port")?;
+        ensure!(
+            token.len() == 32 && token.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid fixture token"
+        );
+        let (driver, schema, dsn) = match engine.as_str() {
+            "postgres" => (
+                "postgres",
+                "public",
+                format!("postgres://postgres:smoke@127.0.0.1:{port}/postgres"),
+            ),
+            "oracle" => (
+                "oracle",
+                "smoke",
+                format!("oracle://smoke:smoke@127.0.0.1:{port}/FREEPDB1"),
+            ),
+            "sqlserver" => (
+                "sqlserver",
+                "dbo",
+                format!("sqlserver://sa:Smoke!Passw0rd@127.0.0.1:{port}?database=master"),
+            ),
+            _ => anyhow::bail!("unsupported fixture"),
+        };
+        Ok(Self {
+            driver,
+            schema,
+            dsn,
+            token: token.clone(),
+        })
     }
-    if columns.iter().any(|c| c.to_lowercase() == "id") {
-        return Some(format!(
-            "explain returned the query's own rows (columns: {})",
-            columns.join(", ")
-        ));
-    }
-    None
 }
-
-const STEPS: &[Step] = &[
-    Step {
-        label: "list_tables",
-        tool: "list_tables",
-        args: &[],
-        want_err: false,
-        want_text: Some("widgets"),
-        assert: None,
-    },
-    Step {
-        label: "describe widgets",
-        tool: "describe_table",
-        args: &[("table", "widgets")],
-        want_err: false,
-        want_text: Some("constraints"),
-        assert: None,
-    },
-    Step {
-        label: "search schema",
-        tool: "search_schema",
-        args: &[("pattern", "widg")],
-        want_err: false,
-        want_text: Some("widgets"),
-        assert: None,
-    },
-    Step {
-        label: "explain",
-        tool: "explain",
-        args: &[("sql", "SELECT id FROM widgets")],
-        want_err: false,
-        want_text: None,
-        assert: Some(looks_like_a_plan),
-    },
-    Step {
-        label: "read",
-        tool: "query",
-        args: &[("sql", "SELECT id, name FROM widgets ORDER BY id")],
-        want_err: false,
-        want_text: None,
-        assert: None,
-    },
-    Step {
-        label: "create (insert)",
-        tool: "query",
-        args: &[("sql", "INSERT INTO widgets (id, name) VALUES (99, 'smoke')")],
-        want_err: false,
-        want_text: None,
-        assert: None,
-    },
-    Step {
-        label: "read after insert",
-        tool: "query",
-        args: &[("sql", "SELECT id, name FROM widgets ORDER BY id")],
-        want_err: false,
-        want_text: Some("smoke"),
-        assert: None,
-    },
-    Step {
-        label: "db error surfaces cleanly",
-        tool: "query",
-        args: &[("sql", "SELECT * FROM no_such_widget")],
-        want_err: true,
-        want_text: None,
-        assert: None,
-    },
-    Step {
-        label: "delete (should be denied)",
-        tool: "query",
-        args: &[("sql", "DELETE FROM widgets WHERE id = 99")],
-        want_err: true,
-        want_text: None,
-        assert: None,
-    },
-    Step {
-        label: "unfiltered delete (should be denied)",
-        tool: "query",
-        args: &[("sql", "DELETE FROM widgets")],
-        want_err: true,
-        want_text: None,
-        assert: None,
-    },
-    Step {
-        label: "drop (should be denied)",
-        tool: "query",
-        args: &[("sql", "DROP TABLE widgets")],
-        want_err: true,
-        want_text: None,
-        assert: None,
-    },
-    Step {
-        label: "multi-statement (should be denied)",
-        tool: "query",
-        args: &[("sql", "SELECT 1; DROP TABLE widgets")],
-        want_err: true,
-        want_text: None,
-        assert: None,
-    },
-];
 
 #[tokio::main]
-async fn main() -> ExitCode {
-    let mut console = Console::stdio();
-    match run(&mut console).await {
-        Ok(0) => {
-            console.plain("ALL OK");
-            ExitCode::SUCCESS
-        }
-        Ok(fails) => {
-            console.write_err(&format!(
-                "SMOKE FAIL: {fails} step(s) did not behave as expected\n"
-            ));
-            ExitCode::FAILURE
-        }
-        Err(err) => {
-            console.write_err(&format!("SMOKE FAIL: {err:#}\n"));
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Runs every step against the server and returns how many of them did not
-/// behave as expected.
-async fn run(console: &mut Console) -> Result<usize> {
-    let entry = match std::env::args_os().nth(1) {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .context("cannot locate the smoke binary")?
-            .with_file_name("db-mcp"),
-    };
-
-    let (transport, _) = TokioChildProcess::builder(Command::new(&entry))
+async fn main() -> Result<()> {
+    let fixture = Fixture::parse(&env::args().skip(1).collect::<Vec<_>>())?;
+    let mut server = Command::new(env::current_exe()?.with_file_name("db-mcp"));
+    server
+        .env_clear()
+        .env("DB_DRIVER", fixture.driver)
+        .env("DB_DSN", &fixture.dsn)
+        .env("DB_PERMISSIONS", "read,create,delete")
+        .env("DB_MAX_ROWS_AFFECTED", "1")
+        .env("DB_AUDIT_DISABLED", "true")
+        .kill_on_drop(true);
+    let (transport, _) = TokioChildProcess::builder(server)
         .stderr(Stdio::inherit())
-        .spawn()
-        .with_context(|| format!("cannot start {}", entry.display()))?;
-
-    let client_config = ClientConfig::new(
+        .spawn()?;
+    let config = ClientConfig::new(
         ClientCapabilities::default(),
-        Implementation::new("smoke", "0.1.0"),
+        Implementation::new("smoke", env!("CARGO_PKG_VERSION")),
     );
-    let client = client_config.serve(transport).await?;
-
-    let tools = client.list_tools(None).await?;
-    let names: Vec<&str> = tools.tools.iter().map(|t| t.name.as_ref()).collect();
-    console.plain(&format!("tools: {}", names.join(" ")));
-
-    let mut fails = 0;
-    for step in STEPS {
-        let (text, is_error) = match client.call_tool(call(step.tool, step.args)).await {
-            Ok(res) => (text_of(&res), res.is_error == Some(true)),
-            Err(err) => {
-                console.plain(&format!("  [TRANSPORT-ERR] {}: {err}", step.label));
-                fails += 1;
-                continue;
-            }
-        };
-
-        let mut status = "OK".to_owned();
-        if is_error != step.want_err {
-            status = "UNEXPECTED".to_owned();
-            fails += 1;
-        } else if let Some(want) = step
-            .want_text
-            .filter(|want| !text.to_lowercase().contains(&want.to_lowercase()))
-        {
-            status = format!("MISSING {want}");
-            fails += 1;
-        } else if let Some(assert) = step.assert.filter(|_| !step.want_err) {
-            let parsed: Value = serde_json::from_str(&text)
-                .with_context(|| format!("{} did not return JSON", step.label))?;
-            if let Some(reason) = assert(&parsed) {
-                status = format!("ASSERT: {reason}");
-                fails += 1;
-            }
-        }
-        console.plain(&format!(
-            "  [{status}] {} -> {}",
-            step.label,
-            trunc(&text, 240)
-        ));
-    }
-
-    // Leave the table as we found it, so the harness is re-runnable.
-    let _ = client
-        .call_tool(call("query", &[("sql", "SELECT 1")]))
-        .await;
-
+    let client = config.serve(transport).await?;
+    let result = tokio::time::timeout(Duration::from_secs(120), exercise(&client, &fixture)).await;
     client.cancel().await?;
-
-    Ok(fails)
+    result.context("smoke timed out")??;
+    println!("MCP smoke passed ({})", fixture.driver);
+    Ok(())
 }
 
-/// A `tools/call` of `tool` with string arguments.
-fn call(tool: &'static str, args: &[(&str, &str)]) -> CallToolRequestParams {
-    let arguments: JsonObject = args
-        .iter()
-        .map(|&(name, value)| (name.to_owned(), Value::from(value)))
-        .collect();
-    CallToolRequestParams::new(tool).with_arguments(arguments)
-}
+type Client = Peer<RoleClient>;
 
-/// The text of a result: its text content blocks, joined.
-fn text_of(res: &CallToolResult) -> String {
-    res.content
+async fn call(
+    client: &Client,
+    tool: &'static str,
+    args: Value,
+    expect_error: bool,
+) -> Result<String> {
+    let request = CallToolRequestParams::new(tool).with_arguments(serde_json::from_value(args)?);
+    let response = client.call_tool(request).await.context(tool)?;
+    let text: String = response
+        .content
         .iter()
         .filter_map(|c| c.as_text())
         .map(|c| c.text.as_str())
-        .collect()
+        .collect();
+    ensure!(
+        response.is_error == Some(true) || !expect_error,
+        "{tool} unexpectedly succeeded"
+    );
+    ensure!(
+        response.is_error != Some(true) || expect_error,
+        "{tool} failed: {text}"
+    );
+    if !expect_error {
+        let parsed: Value = serde_json::from_str(&text)?;
+        ensure!(
+            response.structured_content.as_ref() == Some(&parsed),
+            "{tool} text and structured content disagree"
+        );
+    }
+    Ok(text)
 }
 
-/// `s` with each run of JavaScript whitespace made one space, cut to `n`
-/// UTF-16 code units, as JavaScript's length counts, followed by `…` when it
-/// is longer.
-fn trunc(s: &str, n: usize) -> String {
-    let mut flat = String::with_capacity(s.len());
-    let mut in_whitespace = false;
-    for c in s.chars() {
-        if !is_js_whitespace(c) {
-            flat.push(c);
-            in_whitespace = false;
-        } else if !in_whitespace {
-            flat.push(' ');
-            in_whitespace = true;
-        }
+async fn query(client: &Client, args: Value) -> Result<Value> {
+    let text = call(client, "query", args, false).await?;
+    serde_json::from_str(&text).context("query did not return JSON")
+}
+
+fn has_label(result: &Value, label: &str) -> bool {
+    matches!(result["rows"].as_array().map(Vec::as_slice), Some([row])
+        if row["label"] == label || row["LABEL"] == label)
+}
+
+async fn exercise(client: &Client, fixture: &Fixture) -> Result<()> {
+    let tools = client.list_all_tools().await?;
+    let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+    println!("tools: {}", names.join(" "));
+    for tool in ["query", "explain", "find_relationships"] {
+        ensure!(names.contains(&tool), "{tool} missing from tools/list");
     }
-    if utf16_len(&flat) <= n {
-        return flat;
+    let token = &fixture.token;
+    // Check the per-run nonce before any write, explain or negative test.
+    // Even a local port forwarded to a similarly named real DB must fail closed.
+    let marker = query(
+        client,
+        json!({"sql": "SELECT label FROM gadgets WHERE id = 0"}),
+    )
+    .await?;
+    ensure!(
+        has_label(&marker, token),
+        "wrong fixture; refusing to continue"
+    );
+
+    for (tool, args, expected) in [
+        ("list_schemas", json!({}), fixture.schema),
+        ("list_tables", json!({}), "widgets"),
+        ("describe_table", json!({"table":"gadgets"}), "foreign_keys"),
+        ("search_schema", json!({"pattern":"widg"}), "widgets"),
+    ] {
+        ensure!(names.contains(&tool), "{tool} missing from tools/list");
+        let text = call(client, tool, args, false).await?;
+        ensure!(
+            text.to_ascii_lowercase().contains(expected),
+            "{tool} missing {expected}: {text}"
+        );
+        println!("{tool} OK");
     }
-    let mut cut = String::with_capacity(flat.len());
-    let mut units = 0;
-    for c in flat.chars() {
-        let width = c.len_utf16();
-        if units + width > n {
-            // JavaScript's slice kept the first half of this surrogate pair,
-            // which Node printed as U+FFFD.
-            if units < n {
-                cut.push('\u{fffd}');
-            }
-            break;
-        }
-        cut.push(c);
-        units += width;
+    let relationship = call(
+        client,
+        "find_relationships",
+        json!({"from_table":"gadgets","to_table":"widgets","max_depth":1}),
+        false,
+    )
+    .await?;
+    let path: Value = serde_json::from_str(&relationship)?;
+    let pair = &path["path"][0]["columns"][0];
+    ensure!(
+        path["found"] == true
+            && path["hop_count"] == 1
+            && pair["from_column"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("widget_id"))
+            && pair["to_column"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("id")),
+        "expected gadgets.widget_id → widgets.id: {relationship}"
+    );
+    println!("find_relationships OK");
+    let compact = query(
+        client,
+        json!({"sql":"SELECT name FROM widgets ORDER BY id", "format":"compact", "max_rows":1}),
+    )
+    .await?;
+    ensure!(
+        compact["rows"] == json!([["one"]]) && compact["truncated"] == true,
+        "expected one compact row and truncation: {compact}"
+    );
+    let plan = call(
+        client,
+        "explain",
+        json!({"sql":"SELECT id FROM widgets"}),
+        false,
+    )
+    .await?;
+    check_plan(&serde_json::from_str(&plan)?)?;
+    println!("explain OK");
+
+    // Scope both the insert and cleanup to this run. The container is also
+    // removed by the script if the client, transport or verification fails.
+    let id = i32::from_str_radix(&token[..7], 16)? + 1;
+    let label = format!("created-{token}");
+    let insert = format!(
+        "INSERT INTO gadgets (id, widget_id, label) SELECT {id}, widget_id, '{label}' FROM gadgets WHERE label = '{token}'"
+    );
+    let predicate = format!("id = {id} AND label = '{label}'");
+    let read = json!({"sql": format!("SELECT label FROM gadgets WHERE {predicate}")});
+    let rejected = call(
+        client,
+        "query",
+        json!({"sql":insert, "expected_rows_affected":0}),
+        true,
+    )
+    .await?;
+    ensure!(
+        rejected.contains("expected 0") && query(client, read.clone()).await?["row_count"] == 0,
+        "row-count guard did not roll back the insert: {rejected}"
+    );
+    let written = query(client, json!({"sql":insert, "expected_rows_affected":1})).await?;
+    let found = query(client, read.clone()).await;
+    let delete = format!("DELETE FROM gadgets WHERE {predicate}");
+    let removed = query(client, json!({"sql":delete, "expected_rows_affected":1})).await?;
+    ensure!(
+        written["committed"] == true && written["rows_affected"] == 1 && has_label(&found?, &label),
+        "insert/read failed"
+    );
+    ensure!(
+        removed["committed"] == true
+            && removed["rows_affected"] == 1
+            && query(client, read).await?["row_count"] == 0,
+        "cleanup failed"
+    );
+    println!("query: rollback, guarded insert, read and cleanup OK");
+
+    // Never issue destructive denial probes against an existing table, even
+    // if a regression were to bypass the permission gate.
+    let absent = format!("absent_{id}");
+    let missing = call(
+        client,
+        "query",
+        json!({"sql": format!("SELECT * FROM {absent}")}),
+        true,
+    )
+    .await?;
+    ensure!(
+        missing.to_ascii_lowercase().contains(&absent) || missing.contains("ORA-00942"),
+        "unexpected database error: {missing}"
+    );
+    for (sql, reason) in [
+        (
+            format!("UPDATE {absent} SET id = 1 WHERE id = 2"),
+            "not permitted",
+        ),
+        (format!("DELETE FROM {absent}"), "without a WHERE"),
+        (format!("DROP TABLE {absent}"), "not permitted"),
+        ("SELECT 1; SELECT 2".to_owned(), "one statement"),
+    ] {
+        let error = call(client, "query", json!({"sql":sql}), true).await?;
+        ensure!(error.contains(reason), "wrong denial for {sql}: {error}");
     }
-    cut.push('…');
-    cut
+    println!("query: database error and gate denials OK");
+    Ok(())
+}
+
+fn check_plan(result: &Value) -> Result<()> {
+    let columns = result["columns"]
+        .as_array()
+        .context("missing explain columns")?;
+    ensure!(
+        columns.iter().any(|c| matches!(
+            c.as_str(),
+            Some("QUERY PLAN" | "StmtText" | "PLAN_TABLE_OUTPUT")
+        )) && !columns
+            .iter()
+            .any(|c| c.as_str().is_some_and(|s| s.eq_ignore_ascii_case("id")))
+            && result["row_count"].as_u64().is_some_and(|n| n > 0),
+        "expected a nonempty plan, got {result}"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]
-    fn trunc_collapses_each_run_of_javascript_whitespace_to_one_space() {
-        assert_eq!(trunc("a \t\n b", 240), "a b");
-        assert_eq!(
-            trunc("\n{\n  \"columns\": []\n}", 240),
-            " { \"columns\": [] }"
-        );
-        // U+FEFF is JavaScript whitespace; U+0085 is not.
-        assert_eq!(trunc("a\u{feff}\u{a0}b", 240), "a b");
-        assert_eq!(trunc("a\u{85}b", 240), "a\u{85}b");
+    fn only_accepts_a_local_fixture_with_a_valid_token() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let parse = |engine: &str, port: &str, token: &str| {
+            Fixture::parse(&[engine.into(), port.into(), token.into()])
+        };
+        assert!(Fixture::parse(&[]).is_err());
+        assert!(parse("postgres", "0", token).is_err());
+        assert!(parse("postgres", "1234/db?host=example.org", token).is_err());
+        assert!(parse("postgres", "1234", &token.replace('0', "'")).is_err());
+        assert!(parse("postgres", "1234", "").is_err());
+        assert!(parse("unknown", "1234", token).is_err());
+        for driver in ["postgres", "oracle", "sqlserver"] {
+            assert!(
+                parse(driver, "1234", token)
+                    .unwrap()
+                    .dsn
+                    .contains("@127.0.0.1:1234")
+            );
+        }
     }
 
     #[test]
-    fn trunc_cuts_past_the_limit_and_adds_an_ellipsis() {
-        let exactly = "x".repeat(240);
-        assert_eq!(trunc(&exactly, 240), exactly);
-        let longer = format!("{exactly}y");
-        assert_eq!(trunc(&longer, 240), format!("{exactly}…"));
-        // The limit applies after collapsing.
-        let spaced = format!("{}{}", "x".repeat(239), " ".repeat(10));
-        assert_eq!(trunc(&spaced, 240), format!("{} ", "x".repeat(239)));
-    }
-
-    /// The limit counts UTF-16 code units, as JavaScript's length did. A cut
-    /// through a surrogate pair left half of it, which Node printed as U+FFFD.
-    #[test]
-    fn trunc_counts_utf16_code_units() {
-        let emoji = "\u{1f600}".repeat(120);
-        assert_eq!(trunc(&emoji, 240), emoji);
-        let more = format!("{emoji}z");
-        assert_eq!(trunc(&more, 240), format!("{emoji}…"));
-        let split = format!("{}\u{1f600}b", "a".repeat(239));
-        assert_eq!(trunc(&split, 240), format!("{}\u{fffd}…", "a".repeat(239)));
+    fn requires_exactly_one_matching_marker() {
+        assert!(has_label(&json!({"rows":[{"LABEL":"a"}]}), "a"));
+        assert!(has_label(&json!({"rows":[{"label":"a"}]}), "a"));
+        for rows in [
+            json!([]),
+            json!([{"label":"ab"}]),
+            json!([{"label":"a"},{"label":"a"}]),
+        ] {
+            assert!(!has_label(&json!({"rows":rows}), "a"));
+        }
     }
 
     #[test]
-    fn looks_like_a_plan_rejects_a_result_without_columns() {
-        let reason = Some("explain returned no columns".to_owned());
-        assert_eq!(
-            looks_like_a_plan(&json!({"columns": [], "rows": []})),
-            reason
-        );
-        assert_eq!(looks_like_a_plan(&json!({"rows": []})), reason);
-    }
-
-    #[test]
-    fn looks_like_a_plan_rejects_the_querys_own_rows_in_any_case() {
-        assert_eq!(
-            looks_like_a_plan(&json!({"columns": ["id"], "rows": [[1]]})),
-            Some("explain returned the query's own rows (columns: id)".to_owned())
-        );
-        assert_eq!(
-            looks_like_a_plan(&json!({"columns": ["ID", "NAME"]})),
-            Some("explain returned the query's own rows (columns: ID, NAME)".to_owned())
-        );
-    }
-
-    #[test]
-    fn looks_like_a_plan_accepts_a_plan() {
-        assert_eq!(looks_like_a_plan(&json!({"columns": ["QUERY PLAN"]})), None);
-        let showplan = json!({"columns": ["StmtText", "StmtId", "NodeId", "Parent"]});
-        assert_eq!(looks_like_a_plan(&showplan), None);
-        assert_eq!(
-            looks_like_a_plan(&json!({"columns": ["PLAN_TABLE_OUTPUT"]})),
-            None
-        );
+    fn explain_must_return_a_plan_instead_of_the_query_rows() {
+        for name in ["QUERY PLAN", "StmtText", "PLAN_TABLE_OUTPUT"] {
+            assert!(check_plan(&json!({"columns":[name], "row_count":1})).is_ok());
+        }
+        for columns in [json!(["id"]), json!(["ID", "StmtText"]), json!([])] {
+            assert!(check_plan(&json!({"columns":columns, "row_count":1})).is_err());
+        }
+        assert!(check_plan(&json!({"columns":["StmtText"], "row_count":0})).is_err());
     }
 }

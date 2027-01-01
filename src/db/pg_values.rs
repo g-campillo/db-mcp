@@ -1,17 +1,16 @@
 //! Postgres values in the binary result format, which tokio-postgres
-//! receives, decoded to the [`Cell`] that `pg` handed the TypeScript build
-//! for the same value. pg reads the text format and converts it with
-//! pg-types 2.2, whose parsers are registered by type OID: those types
-//! become JavaScript values (numbers, Dates, Buffers, parsed JSON, interval
-//! and point objects, arrays) and every other type stays a string, the
-//! server's text output. So most rules here rebuild Postgres's text output
-//! from the binary form. A type with no rule here becomes the placeholder
-//! `<unsupported type NAME>`.
+//! receives, decoded to a [`Cell`]. Small integers, floats and booleans are
+//! JSON values; json and jsonb keep their structure and exact numbers;
+//! intervals, points and circles are objects; common arrays are lists. Every
+//! other type is text, rebuilt from the binary form as the server prints it,
+//! so int8 and numeric keep all their digits. Dates and timestamps are ISO
+//! 8601 text with every microsecond: a timestamp without a time zone has no
+//! zone in its text either, and a timestamptz ends in Z. What JSON cannot
+//! hold (NaN and the infinities) is its name as text. A type with no rule
+//! here becomes the placeholder `<unsupported type NAME>`.
 //!
-//! The text forms assume the server's default output settings (DateStyle
-//! ISO, IntervalStyle postgres, extra_float_digits 1 so floats print
-//! shortest) and a `money` with two fraction digits printed as the C and
-//! en_US monetary locales print it: `$1,234.56`, `-$1,234.56`.
+//! The text forms assume a `money` with two fraction digits printed as the C
+//! and en_US monetary locales print it: `$1,234.56`, `-$1,234.56`.
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
@@ -19,15 +18,14 @@ use std::net::Ipv4Addr;
 use std::ops::Range;
 
 use anyhow::{Result, anyhow, bail, ensure};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio_postgres::types::{Kind, Type};
 
-use crate::db::normalize::{Cell, local_to_utc_in};
-use crate::json::{from_parsed_json, js_number};
+use crate::db::normalize::Cell;
+use crate::json::{float_value, from_parsed_json};
 
-/// Type OIDs (pg_type.dat): pg-types registers its parsers by OID.
+/// Type OIDs (pg_type.dat).
 mod oid {
     pub const BOOL: u32 = 16;
     pub const BYTEA: u32 = 17;
@@ -63,9 +61,8 @@ mod oid {
     pub const JSONB: u32 = 3802;
 }
 
-/// The array types pg-types parses into JavaScript arrays, in the order
-/// textParsers.js registers them. pg hands any other array over as
-/// Postgres's text output (array_out).
+/// The array types returned as lists. Any other array is Postgres's text
+/// output (array_out).
 const PARSED_ARRAYS: [u32; 28] = [
     651,  // cidr[]
     1000, // bool[]
@@ -97,47 +94,22 @@ const PARSED_ARRAYS: [u32; 28] = [
     1270, // timetz[]
 ];
 
-/// Converts one value in Postgres's binary result format to the [`Cell`] pg
-/// produced for it; `None` is SQL NULL. Dates and timestamps without a time
-/// zone are read in the process's local time zone, as pg reads them.
-///
-/// Fails on a malformed binary value, and with "Invalid time value" (the
-/// RangeError normalize's toISOString threw) on a date or timestamp no JS
-/// Date holds.
+/// Converts one value in Postgres's binary result format; `None` is SQL
+/// NULL. Fails only on a malformed value or JSON nested too deeply.
 pub fn decode(ty: &Type, raw: Option<&[u8]>) -> Result<Cell> {
-    decode_in(&chrono::Local, ty, raw)
-}
-
-/// [`decode`] with dates and timestamps without a time zone read in `tz`.
-pub(crate) fn decode_in<Tz: TimeZone>(tz: &Tz, ty: &Type, raw: Option<&[u8]>) -> Result<Cell> {
     match raw {
         None => Ok(Cell::Null),
-        Some(raw) => value(tz, ty, raw, Place::Column),
+        Some(raw) => value(ty, raw),
     }
 }
 
-/// Where a value sits. pg-types' array parsers treat two things differently
-/// from its column parsers: numeric[] elements are numbers, and an invalid
-/// Date in an array is written as null rather than failing the query. And
-/// normalize capped a json or jsonb column that JSON.parse turned into a
-/// string, but left arrays, and so the strings in a json[], alone.
-#[derive(Clone, Copy, PartialEq)]
-enum Place {
-    Column,
-    Element,
-}
-
-fn value<Tz: TimeZone>(tz: &Tz, ty: &Type, raw: &[u8], place: Place) -> Result<Cell> {
+fn value(ty: &Type, raw: &[u8]) -> Result<Cell> {
     match ty.kind() {
-        Kind::Domain(base) => return value(tz, base, raw, place),
-        Kind::Array(elem) => return array(tz, ty, elem, raw),
+        Kind::Domain(base) => return value(base, raw),
+        Kind::Array(elem) => return array(ty, elem, raw),
         _ => {}
     }
     if let Some(text) = text_output(ty, raw)? {
-        if ty.oid() == oid::NUMERIC && place == Place::Element {
-            // parseFloatArray. parseFloat reads NaN and ±Infinity too.
-            return Ok(Cell::Number(text.parse().unwrap_or(f64::NAN)));
-        }
         return Ok(Cell::Text(text));
     }
     let cell = match ty.oid() {
@@ -145,26 +117,25 @@ fn value<Tz: TimeZone>(tz: &Tz, ty: &Type, raw: &[u8], place: Place) -> Result<C
         oid::INT2 => Cell::Number(i16::from_be_bytes(be(raw)?).into()),
         oid::INT4 => Cell::Number(i32::from_be_bytes(be(raw)?).into()),
         oid::OID => Cell::Number(u32::from_be_bytes(be(raw)?).into()),
-        oid::FLOAT4 => Cell::Number(float4(f32::from_be_bytes(be(raw)?))),
-        oid::FLOAT8 => Cell::Number(f64::from_be_bytes(be(raw)?)),
+        oid::FLOAT4 => float(float4(f32::from_be_bytes(be(raw)?))),
+        oid::FLOAT8 => float(f64::from_be_bytes(be(raw)?)),
         oid::BYTEA => Cell::Bytes(raw.to_vec()),
-        oid::JSON => json_cell(parse_json(raw)?, place),
+        oid::JSON => json_cell(parse_json(raw)?),
         oid::JSONB => match raw.split_first() {
-            Some((1, text)) => json_cell(parse_json(text)?, place),
+            Some((1, text)) => json_cell(parse_json(text)?),
             Some((version, _)) => bail!("unsupported jsonb version {version}"),
             None => bail!("an empty binary jsonb value"),
         },
-        oid::DATE => date(tz, i32::from_be_bytes(be(raw)?), place)?,
-        oid::TIMESTAMP => timestamp(tz, i64::from_be_bytes(be(raw)?), place)?,
-        oid::TIMESTAMPTZ => timestamptz(i64::from_be_bytes(be(raw)?), place)?,
-        oid::INTERVAL => Cell::Json(interval(raw)?),
+        oid::INTERVAL => interval(raw)?,
         oid::POINT => {
             let [x, y] = floats(raw)?;
-            Cell::Json(json!({"x": js_number(x), "y": js_number(y)}))
+            Cell::Json(json!({"x": float_value(x), "y": float_value(y)}))
         }
         oid::CIRCLE => {
             let [x, y, radius] = floats(raw)?;
-            Cell::Json(json!({"x": js_number(x), "y": js_number(y), "radius": js_number(radius)}))
+            Cell::Json(
+                json!({"x": float_value(x), "y": float_value(y), "radius": float_value(radius)}),
+            )
         }
         _ => unsupported(ty),
     };
@@ -175,8 +146,7 @@ fn unsupported(ty: &Type) -> Cell {
     Cell::Text(format!("<unsupported type {}>", ty.name()))
 }
 
-/// Postgres's text output of the types pg hands over as strings, for those
-/// this module reproduces.
+/// The types written as text.
 fn text_output(ty: &Type, raw: &[u8]) -> Result<Option<String>> {
     if matches!(ty.kind(), Kind::Enum(_)) || ty.name() == "citext" {
         return Ok(Some(String::from_utf8_lossy(raw).into_owned()));
@@ -189,6 +159,9 @@ fn text_output(ty: &Type, raw: &[u8]) -> Result<Option<String>> {
         oid::INT8 => i64::from_be_bytes(be(raw)?).to_string(),
         oid::NUMERIC => numeric_text(raw)?,
         oid::UUID => uuid_text(be(raw)?),
+        oid::DATE => date_text(i32::from_be_bytes(be(raw)?)),
+        oid::TIMESTAMP => timestamp_text(i64::from_be_bytes(be(raw)?), "")?,
+        oid::TIMESTAMPTZ => timestamp_text(i64::from_be_bytes(be(raw)?), "Z")?,
         oid::TIME => time_text(i64::from_be_bytes(be(raw)?))?,
         oid::TIMETZ => timetz_text(raw)?,
         oid::INET => inet_text(raw, false)?,
@@ -415,9 +388,8 @@ fn money_text(cents: i64) -> String {
     text
 }
 
-/// pg parsed float4out's shortest decimal with parseFloat: the float4's
-/// shortest round-trip decimal read as a double, so 1.1 stays 1.1 rather
-/// than widening to 1.100000023841858.
+/// A float4's shortest round-trip decimal read as a double, so 1.1 stays 1.1
+/// rather than widening to 1.100000023841858.
 fn float4(x: f32) -> f64 {
     if !x.is_finite() {
         return f64::from(x);
@@ -425,24 +397,35 @@ fn float4(x: f32) -> f64 {
     x.to_string().parse().unwrap_or(f64::from(x))
 }
 
-/// A parsed json or jsonb value: a column whose value is a JSON string is
-/// [`Cell::Text`], so normalize caps it as it capped the JS string
-/// JSON.parse returned; anything else, and any value in an array, is
-/// [`Cell::Json`].
-fn json_cell(parsed: Value, place: Place) -> Cell {
+/// float8out's name for a value JSON has no number for.
+fn non_finite(x: f64) -> Option<&'static str> {
+    if x.is_nan() {
+        Some("NaN")
+    } else if x.is_infinite() {
+        Some(if x > 0.0 { "Infinity" } else { "-Infinity" })
+    } else {
+        None
+    }
+}
+
+fn float(x: f64) -> Cell {
+    non_finite(x).map_or(Cell::Number(x), |name| Cell::Text(name.to_owned()))
+}
+
+/// A parsed json or jsonb value. A JSON string is [`Cell::Text`], so the cell
+/// cap applies to it as to any other text.
+fn json_cell(parsed: Value) -> Cell {
     match parsed {
-        Value::String(s) if place == Place::Column => Cell::Text(s),
+        Value::String(s) => Cell::Text(s),
         other => Cell::Json(other),
     }
 }
 
 /// How deeply a json or jsonb value may nest its arrays and objects.
-/// JSON.parse has no limit, and the TypeScript's JSON.stringify ran out of
-/// stack past about 6,000 levels. Everything that walks a [`Value`]
-/// (clone, serialise, compare, drop) recurses once a level on its caller's
-/// stack, and the 2 MiB thread stack tokio and the test harness give holds
-/// about 900 levels of the deepest of those (cloning nested objects) in a
-/// debug build, so 512 leaves room.
+/// Everything that walks a [`Value`] (clone, serialise, compare, drop)
+/// recurses once a level on its caller's stack, and the 2 MiB thread stack
+/// tokio and the test harness give holds about 900 levels of the deepest of
+/// those (cloning nested objects) in a debug build, so 512 leaves room.
 const MAX_JSON_DEPTH: usize = 512;
 
 /// The deepest nesting serde_json parses within its own recursion limit,
@@ -454,8 +437,8 @@ const SERDE_JSON_DEPTH: usize = 127;
 /// committed.
 const DEEP_JSON_STACK: usize = 16 << 20;
 
-/// JSON.parse, through [`from_parsed_json`], for values nested at most
-/// [`MAX_JSON_DEPTH`] levels deep.
+/// Parses JSON nested at most [`MAX_JSON_DEPTH`] levels deep, keeping exact
+/// numbers through [`from_parsed_json`].
 fn parse_json(text: &[u8]) -> Result<Value> {
     let (readable, depth) = serde_json_readable(text);
     if depth > MAX_JSON_DEPTH {
@@ -489,13 +472,10 @@ fn parse_readable_json(text: &[u8], unbounded: bool) -> Result<Value> {
     Ok(from_parsed_json(parsed))
 }
 
-/// `text` with the two things JSON.parse accepts and serde_json rejects
-/// rewritten, and how deeply its arrays and objects nest. A number beyond
-/// the double range, which JSON.parse reads as +-Infinity and
-/// JSON.stringify writes as null, becomes `null`. A lone UTF-16 surrogate
-/// escape, which JSON.parse keeps in its string, becomes `\ufffd`: a Rust
-/// string cannot hold one. Only json can carry one: jsonb rejects an
-/// unpaired surrogate.
+/// `text` with what Postgres's json accepts and serde_json rejects rewritten,
+/// and how deeply its arrays and objects nest: a lone UTF-16 surrogate escape
+/// becomes `\ufffd`, as a Rust string cannot hold one. Only json can carry
+/// one; jsonb rejects it.
 fn serde_json_readable(text: &[u8]) -> (Cow<'_, [u8]>, usize) {
     let mut patches = Vec::new();
     let (mut depth, mut max_depth) = (0usize, 0);
@@ -511,16 +491,6 @@ fn serde_json_readable(text: &[u8]) -> (Cow<'_, [u8]>, usize) {
             b']' | b'}' => {
                 depth = depth.saturating_sub(1);
                 i += 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                i += text[i..]
-                    .iter()
-                    .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
-                    .count();
-                if is_infinite_json_number(&text[start..i]) {
-                    patches.push((start..i, &b"null"[..]));
-                }
             }
             _ => i += 1,
         }
@@ -577,126 +547,74 @@ fn hex_escape(text: &[u8], i: usize) -> Option<u16> {
     u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
 }
 
-/// A JSON number (RFC 8259: `-? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)?`)
-/// that rounds to +-Infinity as a double.
-fn is_infinite_json_number(token: &[u8]) -> bool {
-    fn digits(s: &[u8]) -> usize {
-        s.iter().take_while(|b| b.is_ascii_digit()).count()
+/// The days from 2000-01-01, Postgres's epoch, as a proleptic Gregorian
+/// (year, month, day); year 0 is 1 BC. chrono's years stop well short of
+/// Postgres's last date, 5874897-12-31.
+fn civil(days: i64) -> (i64, i64, i64) {
+    // Howard Hinnant's civil_from_days, counting from 0000-03-01 so a leap
+    // day ends its year.
+    let z = days + 730_425;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// An ISO 8601 date, then `time` with its zone, then " BC" as Postgres marks
+/// the years before 1.
+fn calendar_text(days: i64, time: &str) -> String {
+    let (year, month, day) = civil(days);
+    let (year, era) = if year > 0 {
+        (year, "")
+    } else {
+        (1 - year, " BC")
+    };
+    format!("{year:04}-{month:02}-{day:02}{time}{era}")
+}
+
+/// date: days since 2000-01-01, i32::MAX/MIN being ±infinity.
+fn date_text(days: i32) -> String {
+    match days {
+        i32::MAX => "infinity".to_owned(),
+        i32::MIN => "-infinity".to_owned(),
+        _ => calendar_text(days.into(), ""),
     }
-    let mut rest = token.strip_prefix(b"-").unwrap_or(token);
-    let int = digits(rest);
-    if int == 0 || (int > 1 && rest[0] == b'0') {
-        return false;
-    }
-    rest = &rest[int..];
-    if let Some(fraction) = rest.strip_prefix(b".") {
-        let n = digits(fraction);
-        if n == 0 {
-            return false;
+}
+
+/// timestamp and timestamptz: microseconds since 2000-01-01 00:00 (in UTC for
+/// the latter), i64::MAX/MIN being ±infinity.
+fn timestamp_text(micros: i64, zone: &str) -> Result<String> {
+    const DAY: i64 = 86_400_000_000;
+    Ok(match micros {
+        i64::MAX => "infinity".to_owned(),
+        i64::MIN => "-infinity".to_owned(),
+        _ => {
+            let time = time_text(micros.rem_euclid(DAY))?;
+            calendar_text(micros.div_euclid(DAY), &format!("T{time}{zone}"))
         }
-        rest = &fraction[n..];
-    }
-    if let Some(exponent) = rest.strip_prefix(b"e").or_else(|| rest.strip_prefix(b"E")) {
-        let exponent = exponent
-            .strip_prefix(b"+")
-            .or_else(|| exponent.strip_prefix(b"-"))
-            .unwrap_or(exponent);
-        let n = digits(exponent);
-        if n == 0 {
-            return false;
-        }
-        rest = &exponent[n..];
-    }
-    rest.is_empty()
-        && std::str::from_utf8(token)
-            .ok()
-            .and_then(|s| s.parse::<f64>().ok())
-            .is_some_and(f64::is_infinite)
+    })
 }
 
-/// Postgres's epoch for dates and timestamps.
-fn pg_epoch() -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(2000, 1, 1)
-        .expect("a valid date")
-        .and_hms_opt(0, 0, 0)
-        .expect("a valid time")
-}
-
-/// date: days since 2000-01-01, i32::MAX/MIN being ±infinity. pg built the
-/// date at local midnight.
-fn date<Tz: TimeZone>(tz: &Tz, days: i32, place: Place) -> Result<Cell> {
-    if days == i32::MAX || days == i32::MIN {
-        return Ok(infinite_date());
-    }
-    let midnight = TimeDelta::try_days(days.into()).and_then(|d| pg_epoch().checked_add_signed(d));
-    date_cell(midnight.and_then(|ndt| local_instant(tz, ndt)), place)
-}
-
-/// timestamp: microseconds since 2000-01-01 00:00, i64::MAX/MIN being
-/// ±infinity. pg read it as local time, below a millisecond floored.
-fn timestamp<Tz: TimeZone>(tz: &Tz, micros: i64, place: Place) -> Result<Cell> {
-    if micros == i64::MAX || micros == i64::MIN {
-        return Ok(infinite_date());
-    }
-    let local = TimeDelta::try_milliseconds(micros.div_euclid(1000))
-        .and_then(|d| pg_epoch().checked_add_signed(d));
-    date_cell(local.and_then(|ndt| local_instant(tz, ndt)), place)
-}
-
-/// timestamptz: the UTC instant, microseconds since 2000-01-01 00:00Z, below
-/// a millisecond floored.
-fn timestamptz(micros: i64, place: Place) -> Result<Cell> {
-    if micros == i64::MAX || micros == i64::MIN {
-        return Ok(infinite_date());
-    }
-    let millis = micros.div_euclid(1000) + pg_epoch().and_utc().timestamp_millis();
-    date_cell(DateTime::from_timestamp_millis(millis), place)
-}
-
-/// pg returned ±infinity as the number ±Infinity, which JSON.stringify
-/// writes as null.
-fn infinite_date() -> Cell {
-    Cell::Null
-}
-
-/// [`local_to_utc_in`], for a local time a year or more inside chrono's
-/// range so the offset arithmetic stays in it.
-fn local_instant<Tz: TimeZone>(tz: &Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-    let year = local.year();
-    (year > NaiveDate::MIN.year() && year < NaiveDate::MAX.year())
-        .then(|| local_to_utc_in(tz, local))
-}
-
-/// The Date pg built, None when it is an Invalid Date. A JS Date holds
-/// ±8.64e15 ms (about ±271,821 years); chrono stops at ±262,142 years, so
-/// the few years between are treated as invalid too. In a column,
-/// normalize's toISOString throws on an Invalid Date and fails the query;
-/// in an array, JSON.stringify's toJSON writes it as null.
-fn date_cell(t: Option<DateTime<Utc>>, place: Place) -> Result<Cell> {
-    match (t, place) {
-        (Some(t), _) => Ok(Cell::Timestamp(t)),
-        (None, Place::Element) => Ok(Cell::Null),
-        (None, Place::Column) => bail!("Invalid time value"),
-    }
-}
-
-/// postgres-interval 1.2's object for interval_out's text: keys years,
-/// months, days, hours, minutes, seconds, milliseconds, each only when
-/// non-zero. The time part takes the sign of the microseconds, and
-/// milliseconds keep the microseconds as a fraction. An infinite interval
-/// prints as "infinity", which parses to no keys at all.
-fn interval(raw: &[u8]) -> Result<Value> {
+/// An interval as an object with the keys years, months, days, hours,
+/// minutes, seconds and milliseconds, each only when non-zero. The time part
+/// takes the sign of the microseconds, and milliseconds keep the
+/// microseconds as a fraction. An infinite interval is its name as text.
+fn interval(raw: &[u8]) -> Result<Cell> {
     let mut r = Reader(raw);
     let micros = r.i64()?;
     let days = r.i32()?;
     let months = r.i32()?;
     r.finish()?;
-    let mut object = Map::new();
-    let infinite = (micros, days, months) == (i64::MAX, i32::MAX, i32::MAX)
-        || (micros, days, months) == (i64::MIN, i32::MIN, i32::MIN);
-    if infinite {
-        return Ok(Value::Object(object));
+    match (micros, days, months) {
+        (i64::MAX, i32::MAX, i32::MAX) => return Ok(Cell::Text("infinity".to_owned())),
+        (i64::MIN, i32::MIN, i32::MIN) => return Ok(Cell::Text("-infinity".to_owned())),
+        _ => {}
     }
+    let mut object = Map::new();
     let sign = if micros < 0 { -1.0 } else { 1.0 };
     let abs = micros.unsigned_abs();
     let fields = [
@@ -710,10 +628,10 @@ fn interval(raw: &[u8]) -> Result<Value> {
     ];
     for (key, n) in fields {
         if n != 0.0 {
-            object.insert(key.to_owned(), js_number(n));
+            object.insert(key.to_owned(), float_value(n));
         }
     }
-    Ok(Value::Object(object))
+    Ok(Cell::Json(Value::Object(object)))
 }
 
 /// array_send: ndim, a has-null flag, the element OID, (length, lower bound)
@@ -763,7 +681,7 @@ impl<'a> BinaryArray<'a> {
     }
 }
 
-fn array<Tz: TimeZone>(tz: &Tz, ty: &Type, elem: &Type, raw: &[u8]) -> Result<Cell> {
+fn array(ty: &Type, elem: &Type, raw: &[u8]) -> Result<Cell> {
     let array = BinaryArray::read(raw)?;
     if !PARSED_ARRAYS.contains(&ty.oid()) {
         return Ok(match array_text(elem, &array)? {
@@ -779,14 +697,14 @@ fn array<Tz: TimeZone>(tz: &Tz, ty: &Type, elem: &Type, raw: &[u8]) -> Result<Ce
         .iter()
         .map(|item| match item {
             None => Ok(Cell::Null),
-            Some(raw) => value(tz, elem, raw, Place::Element),
+            Some(raw) => value(elem, raw),
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(nest(&array.lens(), &mut cells.into_iter()))
 }
 
-/// The row-major cells as nested lists, one level per dimension, as
-/// postgres-array builds them (lower bounds ignored).
+/// The row-major cells as nested lists, one level per dimension, lower
+/// bounds ignored.
 fn nest(lens: &[usize], cells: &mut impl Iterator<Item = Cell>) -> Cell {
     match lens.split_first() {
         None => cells.next().unwrap_or(Cell::Null),
@@ -825,7 +743,7 @@ fn array_text(elem: &Type, array: &BinaryArray) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// The text form of an element of an array pg-types does not parse.
+/// The text form of an element of an array written as text.
 fn element_text(ty: &Type, raw: &[u8]) -> Result<Option<String>> {
     if let Kind::Domain(base) = ty.kind() {
         return element_text(base, raw);
@@ -952,7 +870,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{FixedOffset, Local, NaiveDate, NaiveDateTime, Utc};
+    use chrono::{NaiveDate, NaiveDateTime};
     use serde_json::{Value, json};
     use tokio_postgres::types::{Field, Kind};
 
@@ -960,19 +878,13 @@ mod tests {
     use crate::db::normalize::{normalize, raw_json};
     use crate::json::stringify_pretty;
 
-    /// UTC-05:00, the zone local dates and timestamps are read in here.
-    fn minus_five() -> FixedOffset {
-        FixedOffset::west_opt(5 * 3600).unwrap()
-    }
-
-    /// \`raw\` decoded as \`ty\`, local times read at UTC-05:00.
     fn dec(ty: &Type, raw: &[u8]) -> Cell {
-        decode_in(&minus_five(), ty, Some(raw)).unwrap()
+        decode(ty, Some(raw)).unwrap()
     }
 
-    /// The error decoding \`raw\` as \`ty\` gives.
+    /// The error decoding `raw` as `ty` gives.
     fn dec_err(ty: &Type, raw: &[u8]) -> String {
-        match decode_in(&minus_five(), ty, Some(raw)) {
+        match decode(ty, Some(raw)) {
             Ok(cell) => panic!("decoded {cell:?}"),
             Err(err) => err.to_string(),
         }
@@ -1040,19 +952,19 @@ mod tests {
     }
 
     /// JSON text nesting `depth` arrays, or objects with the key "a", around
-    /// the number 1e400, as jsonb_out spaces it.
+    /// the number 1, as jsonb_out spaces it.
     fn nested_json_text(depth: usize, objects: bool) -> String {
         let (open, close) = if objects {
             (r#"{"a": "#, "}")
         } else {
             ("[", "]")
         };
-        format!("{}1e400{}", open.repeat(depth), close.repeat(depth))
+        format!("{}1{}", open.repeat(depth), close.repeat(depth))
     }
 
-    /// What JSON.parse reads from [`nested_json_text`].
+    /// The value of [`nested_json_text`].
     fn nested_json_value(depth: usize, objects: bool) -> Value {
-        let mut value = Value::Null;
+        let mut value = json!(1);
         for _ in 0..depth {
             value = if objects {
                 json!({ "a": value })
@@ -1107,11 +1019,6 @@ mod tests {
             .unwrap()
             .to_be_bytes()
             .to_vec()
-    }
-
-    /// The instant an ISO string names.
-    fn instant(iso: &str) -> Cell {
-        Cell::Timestamp(iso.parse::<chrono::DateTime<Utc>>().unwrap())
     }
 
     #[test]
@@ -1227,7 +1134,7 @@ mod tests {
             Cell::Number(2.25)
         );
         assert_eq!(dec(&Type::FLOAT8, &0.1f64.to_be_bytes()), Cell::Number(0.1));
-        // parseFloat("1.1"), not the float4 widened to 1.100000023841858.
+        // Not the float4 widened to 1.100000023841858.
         assert_eq!(dec(&Type::FLOAT4, &1.1f32.to_be_bytes()), Cell::Number(1.1));
         assert_eq!(
             dec(&Type::FLOAT4, &f32::MAX.to_be_bytes()),
@@ -1239,13 +1146,14 @@ mod tests {
         );
         assert_eq!(
             dec(&Type::FLOAT4, &f32::NEG_INFINITY.to_be_bytes()),
-            Cell::Number(f64::NEG_INFINITY)
+            text("-Infinity")
         );
-        let Cell::Number(nan) = dec(&Type::FLOAT8, &f64::NAN.to_be_bytes()) else {
-            panic!("not a number cell");
-        };
-        assert!(nan.is_nan());
-        assert_json(&dec(&Type::FLOAT4, &f32::NAN.to_be_bytes()), Value::Null);
+        assert_eq!(
+            dec(&Type::FLOAT8, &f64::INFINITY.to_be_bytes()),
+            text("Infinity")
+        );
+        assert_eq!(dec(&Type::FLOAT8, &f64::NAN.to_be_bytes()), text("NaN"));
+        assert_eq!(dec(&Type::FLOAT4, &f32::NAN.to_be_bytes()), text("NaN"));
     }
 
     #[test]
@@ -1328,89 +1236,44 @@ mod tests {
     }
 
     #[test]
-    fn json_and_jsonb_are_parsed_as_json_parse_parses() {
-        let json = dec(&Type::JSON, br#"{"b":1,"1":[1.0,2.5,"s"],"a":{"x":null}}"#);
-        assert_json(&json, json!({"1": [1, 2.5, "s"], "b": 1, "a": {"x": null}}));
+    fn json_and_jsonb_keep_their_structure_order_and_exact_numbers() {
+        let json = dec(&Type::JSON, br#"{"b":1,"1":[1.5,"s"],"a":{"x":null}}"#);
+        assert_json(&json, json!({"b": 1, "1": [1.5, "s"], "a": {"x": null}}));
+        // Numbers a double cannot hold exactly are their digits as text.
         let jsonb = dec(
             &Type::JSONB,
-            b"\x01{\"k\": 10000000000000001, \"20\": 1.50}",
+            b"\x01{\"id\": 9007199254740993, \"x\": 0.12345678901234567890}",
         );
-        assert_json(&jsonb, json!({"20": 1.5, "k": 10000000000000000u64}));
-        assert_eq!(
-            stringify_pretty(&raw_json(&jsonb)),
-            "{\n  \"20\": 1.5,\n  \"k\": 10000000000000000\n}"
+        assert_json(
+            &jsonb,
+            json!({"id": "9007199254740993", "x": "0.12345678901234567890"}),
+        );
+        let huge = format!("1{}", "0".repeat(400));
+        assert_json(
+            &dec(&Type::JSONB, format!("\x01[1, {huge}]").as_bytes()),
+            json!([1, huge]),
         );
         assert!(dec_err(&Type::JSONB, b"\x02{}").contains("jsonb version 2"));
         assert!(dec_err(&Type::JSON, b"{").contains("json"));
+        assert!(dec_err(&Type::JSON, b"[01]").contains("json"));
     }
 
     #[test]
     fn a_top_level_json_string_is_text_so_normalize_caps_it() {
-        // JSON.parse returned a JS string, which normalize capped like text.
         assert_eq!(dec(&Type::JSON, br#""abc""#), text("abc"));
         assert_eq!(dec(&Type::JSONB, b"\x01\"abc\""), text("abc"));
         assert_eq!(
             normalize(&dec(&Type::JSONB, b"\x01\"abcdef\""), 3),
             json!("abc... [truncated, 6 bytes total]")
         );
-        // normalize leaves arrays alone, so their elements stay parsed JSON.
         let docs = array(oid::JSON, &[(1, 1)], &[bytes(r#""abc""#)]);
-        assert_eq!(
-            dec(&Type::JSON_ARRAY, &docs),
-            Cell::List(vec![Cell::Json(json!("abc"))])
-        );
-        let docs = array(oid::JSONB, &[(1, 1)], &[Some(b"\x01\"abc\"".to_vec())]);
-        assert_eq!(
-            dec(&Type::JSONB_ARRAY, &docs),
-            Cell::List(vec![Cell::Json(json!("abc"))])
-        );
-    }
-
-    #[test]
-    fn a_json_number_beyond_the_double_range_is_null() {
-        // JSON.parse reads these as +-Infinity, which JSON.stringify writes
-        // as null; serde_json rejects them. Each golden is
-        // JSON.stringify(JSON.parse(text)).
-        assert_json(&dec(&Type::JSON, b"1e400"), Value::Null);
-        assert_json(&dec(&Type::JSON, b"-1e999"), Value::Null);
-        assert_json(
-            &dec(&Type::JSON, br#"{"a":[1,1e400]}"#),
-            json!({"a": [1, null]}),
-        );
-        assert_json(
-            &dec(&Type::JSON, br#"["\"1e400",1e400,"\\",-2E+400]"#),
-            json!(["\"1e400", null, "\\", null]),
-        );
-        assert_json(
-            &dec(&Type::JSON, br#"{"1e400":1E400}"#),
-            json!({"1e400": null}),
-        );
-        // jsonb keeps numbers as numeric, so it prints 1e400 in full.
-        let huge = format!("\x01[1{}]", "0".repeat(400));
-        assert_json(&dec(&Type::JSONB, huge.as_bytes()), json!([null]));
-        let docs = array(oid::JSON, &[(1, 1)], &[bytes("1e400")]);
-        assert_json(&dec(&Type::JSON_ARRAY, &docs), json!([null]));
-        // The edge of the range, and an underflow, which is 0.
-        assert_json(
-            &dec(
-                &Type::JSON,
-                b"[1.7976931348623158e308,1.7976931348623159e308,1e-400]",
-            ),
-            json!([f64::MAX, null, 0]),
-        );
-        // Not JSON numbers, so still not JSON.
-        assert!(dec_err(&Type::JSON, b"[01e400]").contains("json"));
-        assert!(dec_err(&Type::JSON, b"[1.e400]").contains("json"));
-        assert!(dec_err(&Type::JSON, b"[1e400.5]").contains("json"));
+        assert_eq!(dec(&Type::JSON_ARRAY, &docs), Cell::List(vec![text("abc")]));
     }
 
     #[test]
     fn a_lone_surrogate_in_json_is_the_replacement_character() {
-        // Deliberate difference: JSON.parse keeps a lone UTF-16 surrogate,
-        // which JSON.stringify writes as an escape ("\ud800"). A Rust string
-        // cannot hold one, so it reads as U+FFFD: the same 3 UTF-8 bytes and
-        // 1 UTF-16 unit, so the caps count it alike. Only json can hold one:
-        // jsonb rejects an unpaired surrogate.
+        // A Rust string cannot hold a lone UTF-16 surrogate. Only json can:
+        // jsonb rejects an unpaired one.
         assert_eq!(dec(&Type::JSON, br#""\ud800""#), text("\u{FFFD}"));
         assert_json(
             &dec(&Type::JSON, br#"{"k":"\ud800A\udc00"}"#),
@@ -1420,7 +1283,7 @@ mod tests {
             &dec(&Type::JSON, br#"{"\uDBFF":["\ud800\u0041"]}"#),
             json!({"\u{FFFD}": ["\u{FFFD}A"]}),
         );
-        // A pair is one character, as JSON.parse reads it, also after a
+        // A pair is one character, also after a
         // lone surrogate; an escaped backslash is not an escape.
         assert_eq!(dec(&Type::JSON, br#""\ud83d\ude00""#), text("\u{1F600}"));
         assert_eq!(
@@ -1431,13 +1294,13 @@ mod tests {
         let docs = array(oid::JSON, &[(1, 1)], &[bytes(r#""\udc00""#)]);
         assert_eq!(
             dec(&Type::JSON_ARRAY, &docs),
-            Cell::List(vec![Cell::Json(json!("\u{FFFD}"))])
+            Cell::List(vec![text("\u{FFFD}")])
         );
     }
 
     #[test]
     fn json_nested_up_to_512_levels_is_parsed() {
-        // JSON.parse has no depth limit; serde_json's own stops at 128.
+        // serde_json's own limit stops at 128.
         for depth in [127, 128, 129, 512] {
             for objects in [false, true] {
                 let text = nested_json_text(depth, objects);
@@ -1457,8 +1320,6 @@ mod tests {
 
     #[test]
     fn json_nested_deeper_than_512_levels_is_an_error() {
-        // Deliberate difference: the TypeScript read any depth, and its
-        // JSON.stringify ran out of stack past about 6,000 levels.
         for depth in [513, 100_000] {
             for objects in [false, true] {
                 let text = nested_json_text(depth, objects);
@@ -1499,88 +1360,93 @@ mod tests {
     }
 
     #[test]
-    fn date_is_local_midnight() {
-        assert_eq!(
-            dec(&Type::DATE, &date_bytes(2026, 7, 29)),
-            instant("2026-07-29T05:00:00Z")
-        );
-        assert_eq!(
-            dec(&Type::DATE, &date_bytes(1969, 12, 31)),
-            instant("1969-12-31T05:00:00Z")
-        );
-        // pg read 0044-03-15 BC as the year -43.
-        assert_eq!(
-            dec(&Type::DATE, &date_bytes(-43, 3, 15)),
-            instant("-0043-03-15T05:00:00Z")
-        );
-    }
-
-    #[test]
-    fn infinite_dates_and_timestamps_are_null() {
-        // pg returned the number ±Infinity, which JSON.stringify writes as null.
-        for raw in [i32::MAX.to_be_bytes(), i32::MIN.to_be_bytes()] {
-            assert_eq!(dec(&Type::DATE, &raw), Cell::Null);
+    fn a_date_is_its_calendar_day() {
+        for (y, m, d, golden) in [
+            (2026, 7, 29, "2026-07-29"),
+            (2000, 1, 1, "2000-01-01"),
+            (2000, 2, 29, "2000-02-29"),
+            (1999, 12, 31, "1999-12-31"),
+            (1900, 3, 1, "1900-03-01"),
+            (1, 1, 1, "0001-01-01"),
+            (0, 12, 31, "0001-12-31 BC"),
+            (-43, 3, 15, "0044-03-15 BC"),
+            (10000, 1, 1, "10000-01-01"),
+        ] {
+            assert_eq!(dec(&Type::DATE, &date_bytes(y, m, d)), text(golden));
         }
-        for raw in [i64::MAX.to_be_bytes(), i64::MIN.to_be_bytes()] {
-            assert_eq!(dec(&Type::TIMESTAMP, &raw), Cell::Null);
-            assert_eq!(dec(&Type::TIMESTAMPTZ, &raw), Cell::Null);
+        // Postgres's first and last dates, past chrono's range.
+        let date = |days: i32| dec(&Type::DATE, &days.to_be_bytes());
+        assert_eq!(date(-2_451_545), text("4714-11-24 BC"));
+        assert_eq!(date(2_145_031_948), text("5874897-12-31"));
+    }
+
+    #[test]
+    fn civil_agrees_with_chrono() {
+        let epoch = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+        for days in (-800_000..800_000).step_by(97) {
+            let date = epoch + chrono::TimeDelta::days(days);
+            let (y, m, d) = civil(days);
+            assert_eq!(
+                format!("{y} {m} {d}"),
+                date.format("%-Y %-m %-d").to_string()
+            );
         }
     }
 
     #[test]
-    fn a_date_no_js_date_holds_fails_as_to_iso_string_does() {
-        // 5874897-12-31, Postgres's last date: new Date(...) is an Invalid
-        // Date, and normalize's toISOString throws.
-        let last = (i32::MAX - 1).to_be_bytes();
-        assert_eq!(dec_err(&Type::DATE, &last), "Invalid time value");
-        let last = (i64::MAX - 1).to_be_bytes();
-        assert_eq!(dec_err(&Type::TIMESTAMP, &last), "Invalid time value");
-        assert_eq!(dec_err(&Type::TIMESTAMPTZ, &last), "Invalid time value");
-        // In an array JSON.stringify calls toJSON, which writes it as null.
-        let dates = array(
-            oid::DATE,
-            &[(1, 1)],
-            &[Some((i32::MAX - 1).to_be_bytes().to_vec())],
+    fn a_timestamp_keeps_its_microseconds_and_has_no_zone() {
+        for (t, golden) in [
+            (
+                local(2026, 7, 29, 12, 34, 56, 789_123),
+                "2026-07-29T12:34:56.789123",
+            ),
+            (local(2026, 7, 29, 0, 0, 0, 0), "2026-07-29T00:00:00"),
+            // Skipped by daylight saving in some zones, so it must not be
+            // read as a local time.
+            (
+                local(2026, 3, 8, 2, 30, 0, 500_000),
+                "2026-03-08T02:30:00.5",
+            ),
+            // Before 2000 the microseconds are negative.
+            (
+                local(1999, 12, 31, 23, 59, 59, 999_999),
+                "1999-12-31T23:59:59.999999",
+            ),
+            (local(-43, 3, 15, 1, 2, 3, 0), "0044-03-15T01:02:03 BC"),
+        ] {
+            assert_eq!(dec(&Type::TIMESTAMP, &timestamp_bytes(t)), text(golden));
+        }
+        // 294276-12-31 23:59:59.999999, Postgres's last timestamp.
+        assert_eq!(
+            dec(
+                &Type::TIMESTAMP,
+                &9_223_371_331_199_999_999i64.to_be_bytes()
+            ),
+            text("294276-12-31T23:59:59.999999")
         );
-        assert_eq!(dec(&Type::DATE_ARRAY, &dates), Cell::List(vec![Cell::Null]));
     }
 
     #[test]
-    fn timestamp_is_local_time_floored_to_milliseconds() {
-        let t = local(2026, 7, 29, 12, 34, 56, 789_123);
-        assert_eq!(
-            dec(&Type::TIMESTAMP, &timestamp_bytes(t)),
-            instant("2026-07-29T17:34:56.789Z")
-        );
-        // Before 2000 the microseconds are negative: still floored.
-        let t = local(1999, 12, 31, 23, 59, 59, 999_500);
-        assert_eq!(
-            dec(&Type::TIMESTAMP, &timestamp_bytes(t)),
-            instant("2000-01-01T04:59:59.999Z")
-        );
-    }
-
-    #[test]
-    fn timestamptz_is_its_instant_floored_to_milliseconds() {
+    fn a_timestamptz_is_its_utc_instant() {
         let t = local(2026, 7, 29, 10, 34, 56, 789_123);
-        for tz_hours in [-5, 0, 9] {
-            let tz = FixedOffset::east_opt(tz_hours * 3600).unwrap();
-            let cell = decode_in(&tz, &Type::TIMESTAMPTZ, Some(&timestamp_bytes(t))).unwrap();
-            assert_eq!(cell, instant("2026-07-29T10:34:56.789Z"));
-        }
+        assert_eq!(
+            dec(&Type::TIMESTAMPTZ, &timestamp_bytes(t)),
+            text("2026-07-29T10:34:56.789123Z")
+        );
         assert_eq!(
             dec(&Type::TIMESTAMPTZ, &(-1i64).to_be_bytes()),
-            instant("1999-12-31T23:59:59.999Z")
+            text("1999-12-31T23:59:59.999999Z")
         );
     }
 
     #[test]
-    fn decode_reads_local_times_in_the_process_time_zone() {
-        let raw = timestamp_bytes(local(2026, 7, 29, 12, 34, 56, 0));
-        assert_eq!(
-            decode(&Type::TIMESTAMP, Some(&raw)).unwrap(),
-            decode_in(&Local, &Type::TIMESTAMP, Some(&raw)).unwrap()
-        );
+    fn infinite_dates_and_timestamps_keep_their_sign() {
+        assert_eq!(dec(&Type::DATE, &i32::MAX.to_be_bytes()), text("infinity"));
+        assert_eq!(dec(&Type::DATE, &i32::MIN.to_be_bytes()), text("-infinity"));
+        for ty in [Type::TIMESTAMP, Type::TIMESTAMPTZ] {
+            assert_eq!(dec(&ty, &i64::MAX.to_be_bytes()), text("infinity"));
+            assert_eq!(dec(&ty, &i64::MIN.to_be_bytes()), text("-infinity"));
+        }
     }
 
     #[test]
@@ -1624,9 +1490,9 @@ mod tests {
     }
 
     #[test]
-    fn interval_is_a_postgres_interval_object() {
+    fn interval_is_an_object_of_its_non_zero_fields() {
         let time = ((4 * 60 + 5) * 60 + 6) * 1_000_000 + 789_000;
-        // pg-types on '1 year 2 mons 3 days 04:05:06.789'.
+        // '1 year 2 mons 3 days 04:05:06.789'.
         assert_json(
             &dec(&Type::INTERVAL, &interval(time, 3, 14)),
             json!({"years": 1, "months": 2, "days": 3, "hours": 4, "minutes": 5, "seconds": 6, "milliseconds": 789}),
@@ -1636,14 +1502,15 @@ mod tests {
             &dec(&Type::INTERVAL, &interval(-time, 3, -14)),
             json!({"years": -1, "months": -2, "days": 3, "hours": -4, "minutes": -5, "seconds": -6, "milliseconds": -789}),
         );
-        // '00:00:00', 'infinity' and '-infinity' parse to no fields at all.
-        for raw in [
-            interval(0, 0, 0),
-            interval(i64::MAX, i32::MAX, i32::MAX),
-            interval(i64::MIN, i32::MIN, i32::MIN),
-        ] {
-            assert_json(&dec(&Type::INTERVAL, &raw), json!({}));
-        }
+        assert_json(&dec(&Type::INTERVAL, &interval(0, 0, 0)), json!({}));
+        assert_eq!(
+            dec(&Type::INTERVAL, &interval(i64::MAX, i32::MAX, i32::MAX)),
+            text("infinity")
+        );
+        assert_eq!(
+            dec(&Type::INTERVAL, &interval(i64::MIN, i32::MIN, i32::MIN)),
+            text("-infinity")
+        );
         // '-00:00:00.0005', '-1 days +00:00:00.000001', '25 years 100:00:00'
         assert_json(
             &dec(&Type::INTERVAL, &interval(-500, 0, 0)),
@@ -1785,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn arrays_pg_types_parses_are_nested_lists() {
+    fn common_arrays_are_nested_lists() {
         let ints = array(oid::INT4, &[(3, 1)], &[int4(1), None, int4(3)]);
         assert_eq!(
             dec(&Type::INT4_ARRAY, &ints),
@@ -1803,7 +1670,7 @@ mod tests {
                 Cell::List(vec![text("c"), Cell::Null]),
             ])
         );
-        // postgres-array skips the dimension decoration of '[0:1]={1,2}'.
+        // The lower bound of '[0:1]={1,2}' is dropped.
         let shifted = array(oid::INT4, &[(2, 0)], &[int4(1), int4(2)]);
         assert_eq!(
             dec(&Type::INT4_ARRAY, &shifted),
@@ -1816,31 +1683,27 @@ mod tests {
     }
 
     #[test]
-    fn array_elements_follow_pg_types_array_parsers() {
-        // parseFloatArray: numeric[] elements are numbers.
+    fn array_elements_are_written_as_columns_of_their_type_are() {
+        // Every digit, as in a numeric column.
         let nums = array(
             oid::NUMERIC,
             &[(4, 1)],
             &[
-                Some(numeric(0, 0, 1, &[1, 5000])),
+                Some(numeric(0, 0, 2, &[1, 5000])),
                 Some(numeric(2, 0, 9, &[1, 2345, 6789, 0, 0, 1000])),
                 Some(numeric(0, 0xD000, 0, &[])),
                 Some(numeric(0, 0xC000, 0, &[])),
             ],
         );
-        let Cell::List(items) = dec(&Type::NUMERIC_ARRAY, &nums) else {
-            panic!("not a list");
-        };
         assert_eq!(
-            items[..3],
-            [
-                Cell::Number(1.5),
-                Cell::Number(123456789.0),
-                Cell::Number(f64::INFINITY),
-            ]
+            dec(&Type::NUMERIC_ARRAY, &nums),
+            Cell::List(vec![
+                text("1.50"),
+                text("123456789.000000001"),
+                text("Infinity"),
+                text("NaN"),
+            ])
         );
-        assert!(matches!(items[3], Cell::Number(x) if x.is_nan()));
-        // parseStringArray: money[] elements stay text.
         let money = array(
             oid::MONEY,
             &[(2, 1)],
@@ -1853,7 +1716,6 @@ mod tests {
             dec(&Type::MONEY_ARRAY, &money),
             Cell::List(vec![text("$1,234.56"), text("-$0.05")])
         );
-        // parseBigIntegerArray, parseDateArray, parseIntervalArray, parseJsonArray.
         let big = array(
             oid::INT8,
             &[(1, 1)],
@@ -1873,7 +1735,7 @@ mod tests {
         );
         assert_eq!(
             dec(&Type::DATE_ARRAY, &dates),
-            Cell::List(vec![Cell::Null, instant("2026-07-29T05:00:00Z")])
+            Cell::List(vec![text("infinity"), text("2026-07-29")])
         );
         let intervals = array(oid::INTERVAL, &[(1, 1)], &[Some(interval(0, 1, 0))]);
         assert_json(
@@ -1890,7 +1752,7 @@ mod tests {
 
     #[test]
     fn other_arrays_are_postgres_array_text() {
-        // pg-types has no parser for name[], so pg handed over '{a,b}'.
+        // name[] is not one of PARSED_ARRAYS.
         let names = array(oid::NAME, &[(2, 1)], &[bytes("a"), bytes("b")]);
         assert_eq!(dec(&Type::NAME_ARRAY, &names), text("{a,b}"));
         let quoted = array(
@@ -1970,13 +1832,13 @@ mod tests {
             Kind::Composite(vec![Field::new("a".to_owned(), Type::INT4)]),
         );
         assert_eq!(dec(&pair, &[0, 0, 0, 0]), text("<unsupported type pair>"));
-        // An array pg-types does not parse, of a type with no text form here.
+        // An array written as text, of a type with no text form here.
         let ranges = array(Type::INT4_RANGE.oid(), &[(1, 1)], &[Some(range.clone())]);
         assert_eq!(
             dec(&Type::INT4_RANGE_ARRAY, &ranges),
             text("<unsupported type _int4range>")
         );
-        // One pg-types parses keeps its shape, each element a placeholder.
+        // One returned as a list keeps its shape, each element a placeholder.
         let ranges = array(Type::NUM_RANGE.oid(), &[(1, 1)], &[Some(range)]);
         assert_eq!(
             dec(&Type::NUM_RANGE_ARRAY, &ranges),
@@ -1990,15 +1852,15 @@ mod tests {
             dec_err(&Type::INT4, &[0, 0, 1]),
             "a binary value of 3 bytes where 4 were expected"
         );
-        assert!(decode_in(&Utc, &Type::NUMERIC, Some(&[0, 1, 0, 0])).is_err());
-        assert!(decode_in(&Utc, &Type::NUMERIC, Some(&numeric(0, 0x1234, 0, &[]))).is_err());
-        assert!(decode_in(&Utc, &Type::NUMERIC, Some(&numeric(0, 0, 0, &[10000]))).is_err());
-        assert!(decode_in(&Utc, &Type::TIME, Some(&(-1i64).to_be_bytes())).is_err());
-        assert!(decode_in(&Utc, &Type::INET, Some(&inet(2, 33, false, &[1, 2, 3, 4]))).is_err());
-        assert!(decode_in(&Utc, &Type::INET, Some(&inet(3, 8, false, &[1, 2, 3, 4]))).is_err());
+        assert!(decode(&Type::NUMERIC, Some(&[0, 1, 0, 0])).is_err());
+        assert!(decode(&Type::NUMERIC, Some(&numeric(0, 0x1234, 0, &[]))).is_err());
+        assert!(decode(&Type::NUMERIC, Some(&numeric(0, 0, 0, &[10000]))).is_err());
+        assert!(decode(&Type::TIME, Some(&(-1i64).to_be_bytes())).is_err());
+        assert!(decode(&Type::INET, Some(&inet(2, 33, false, &[1, 2, 3, 4]))).is_err());
+        assert!(decode(&Type::INET, Some(&inet(3, 8, false, &[1, 2, 3, 4]))).is_err());
         let short = array(oid::INT4, &[(2, 1)], &[int4(1)]);
-        assert!(decode_in(&Utc, &Type::INT4_ARRAY, Some(&short)).is_err());
+        assert!(decode(&Type::INT4_ARRAY, Some(&short)).is_err());
         let long = [array(oid::INT4, &[(1, 1)], &[int4(1)]), vec![0]].concat();
-        assert!(decode_in(&Utc, &Type::INT4_ARRAY, Some(&long)).is_err());
+        assert!(decode(&Type::INT4_ARRAY, Some(&long)).is_err());
     }
 }

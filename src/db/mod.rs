@@ -12,22 +12,23 @@ pub mod rows;
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::ResolvedConfig;
 use crate::drivers::SqlDriver;
+use crate::permissions::StatementPlan;
+pub use rows::unique_column_names;
 
-/// The JSON-serialisable result returned to the agent. Unset optional fields
-/// are omitted, as JSON.stringify omits undefined ones; serialise it with
-/// [`crate::json::stringify_pretty`] to write it as the TypeScript build did.
+/// Result before optional compact formatting. Only confirmed counts are returned.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct QueryResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub columns: Option<Vec<String>>,
-    /// Row objects, keys in JavaScript's order.
+    /// Row objects, keys in projection order.
     pub rows: Vec<Value>,
     pub row_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,6 +54,46 @@ impl Serialize for SectionResult {
     }
 }
 
+/// Limits for a single statement. Row guards are checked by the driver inside
+/// the transaction, before committing, independently of the result row limit.
+#[derive(Clone, Debug)]
+pub struct ExecutionOptions {
+    pub compact: bool,
+    pub expected_rows_affected: Option<u64>,
+    pub max_rows_affected: Option<u64>,
+    pub max_rows: usize,
+    pub cancel: CancellationToken,
+}
+
+impl ExecutionOptions {
+    pub fn guarded(&self) -> bool {
+        self.expected_rows_affected.is_some() || self.max_rows_affected.is_some()
+    }
+
+    pub fn check_affected(&self, count: Option<u64>) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            bail!("cancelled before commit");
+        }
+        if !self.guarded() {
+            return Ok(());
+        }
+        let Some(actual) = count else {
+            bail!("cannot verify rows affected; refusing to commit");
+        };
+        if let Some(expected) = self.expected_rows_affected
+            && actual != expected
+        {
+            bail!("expected {expected} rows affected, got {actual}; refusing to commit");
+        }
+        if let Some(max) = self.max_rows_affected
+            && actual > max
+        {
+            bail!("maximum {max} rows affected, got {actual}; refusing to commit");
+        }
+        Ok(())
+    }
+}
+
 /// The seam between the tools and the three drivers. Each adapter owns its
 /// pool, placeholder syntax, timeout mechanism, row-cap strategy and catalog
 /// SQL.
@@ -60,11 +101,16 @@ impl Serialize for SectionResult {
 pub trait DbAdapter: Send + Sync {
     fn cfg(&self) -> &ResolvedConfig;
 
-    /// Runs a row-returning statement, capped at cfg.max_rows.
-    async fn run_read(&self, sql: &str) -> Result<QueryResult>;
+    /// Execute exactly the authorized statement. A mutation may also return rows.
+    async fn execute(
+        &self,
+        sql: &str,
+        plan: &StatementPlan,
+        options: &ExecutionOptions,
+    ) -> Result<QueryResult>;
 
-    /// Runs a non-row-returning statement and reports rows affected.
-    async fn run_write(&self, sql: &str) -> Result<QueryResult>;
+    async fn list_schemas(&self) -> Result<QueryResult>;
+    async fn relationships(&self) -> Result<QueryResult>;
 
     /// Base tables and views, optionally filtered by schema/owner.
     async fn list_tables(&self, schema: &str) -> Result<QueryResult>;
@@ -110,6 +156,27 @@ mod tests {
     use crate::db::rows::affected_result;
     use crate::json::stringify_pretty;
 
+    #[test]
+    fn guards_require_reliable_counts_and_respect_cancellation() {
+        let mut opts = ExecutionOptions {
+            compact: false,
+            expected_rows_affected: None,
+            max_rows_affected: None,
+            max_rows: 5,
+            cancel: CancellationToken::new(),
+        };
+        opts.check_affected(None).unwrap();
+        opts.max_rows_affected = Some(5);
+        assert!(opts.check_affected(None).is_err());
+        opts.check_affected(Some(5)).unwrap();
+        assert!(opts.check_affected(Some(6)).is_err());
+        opts.expected_rows_affected = Some(0);
+        assert!(opts.check_affected(Some(1)).is_err());
+        opts.check_affected(Some(0)).unwrap();
+        opts.cancel.cancel();
+        assert!(opts.check_affected(Some(0)).is_err());
+    }
+
     /// The output of a future that finishes without waiting on anything.
     fn ready<F: Future>(fut: F) -> F::Output {
         match pin!(fut).poll(&mut Context::from_waker(Waker::noop())) {
@@ -124,7 +191,6 @@ mod tests {
             ("zeta".to_owned(), affected_result(None)),
             ("alpha".to_owned(), affected_result(Some(2))),
         ]);
-        // JSON.stringify({zeta: affectedResult(undefined), alpha: affectedResult(2)}, null, 2)
         assert_eq!(
             stringify_pretty(&serde_json::to_value(&sections).unwrap()),
             "{\n  \"zeta\": {\n    \"rows\": [],\n    \"row_count\": 0\n  },\n  \"alpha\": {\n    \"rows\": [],\n    \"row_count\": 0,\n    \"rows_affected\": 2\n  }\n}"

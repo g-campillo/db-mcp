@@ -1,5 +1,4 @@
-//! A small async connection pool, standing in for the pools pg and mssql
-//! gave the TypeScript build: at most `max` connections out at once, and
+//! A small async connection pool: at most `max` connections out at once, and
 //! released connections kept for reuse until they have sat idle for
 //! `idle_timeout`. An idle connection past its timeout is closed the next
 //! time the pool is asked for one, rather than by a timer.
@@ -13,8 +12,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
-/// pg's error for a pool used after `pool.end()`.
-const CLOSED: &str = "Cannot use a pool after calling end on the pool";
+/// The error for a pool used after [`Pool::close`].
+const CLOSED: &str = "connection pool is closed";
 
 /// Connections of type `C`, opened on demand by the caller's `connect`.
 pub struct Pool<C> {
@@ -55,7 +54,10 @@ impl<C: Send> Pool<C> {
     }
 
     /// Takes an idle connection (dropping ones idle longer than idle_timeout)
-    /// or opens one with `connect`. Waits while `max` connections are out.
+    /// or opens one with `connect`. Waits while `max` connections are out, for
+    /// as long as that takes: a caller that needs a deadline sets its own, and
+    /// dropping the future gives up its place or its slot. Fails once the pool
+    /// is closed, also when that happens while `connect` runs.
     pub async fn get<F, Fut>(&self, connect: F) -> Result<Pooled<'_, C>>
     where
         F: FnOnce() -> Fut,
@@ -67,7 +69,12 @@ impl<C: Send> Pool<C> {
         };
         let conn = match self.take_idle() {
             Some(conn) => conn,
-            None => connect().await?,
+            None => {
+                self.check_open()?;
+                let conn = connect().await?;
+                self.check_open()?;
+                conn
+            }
         };
         Ok(Pooled {
             pool: self,
@@ -86,6 +93,13 @@ impl<C: Send> Pool<C> {
         };
         self.permits.close();
         drop(idle);
+    }
+
+    fn check_open(&self) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            bail!(CLOSED);
+        }
+        Ok(())
     }
 
     /// The most recently released idle connection that is still fresh and
@@ -291,9 +305,40 @@ mod tests {
         let pool = Pool::new(5, MINUTE);
         pool.close();
         let err = pool.get(|| async { Ok(1) }).await.err().unwrap();
-        assert_eq!(
-            err.to_string(),
-            "Cannot use a pool after calling end on the pool"
-        );
+        assert_eq!(err.to_string(), "connection pool is closed");
+    }
+
+    #[tokio::test]
+    async fn closing_fails_a_waiting_get() {
+        let pool = Pool::new(1, MINUTE);
+        let _held = pool.get(|| async { Ok(1) }).await.unwrap();
+        let mut waiting = pin!(pool.get(|| async { Ok(2) }));
+        assert!(poll!(&mut waiting).is_pending());
+        pool.close();
+        assert_eq!(waiting.await.err().unwrap().to_string(), CLOSED);
+    }
+
+    #[tokio::test]
+    async fn a_connection_opened_while_the_pool_closes_is_dropped() {
+        let drops = AtomicUsize::new(0);
+        let pool = Pool::new(1, MINUTE);
+        let opened = pool.get(|| async {
+            pool.close();
+            Ok(Tracked { drops: &drops })
+        });
+        assert_eq!(opened.await.err().unwrap().to_string(), CLOSED);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_get_gives_its_slot_back() {
+        let pool: Pool<u32> = Pool::new(1, MINUTE);
+        {
+            let mut connecting = pin!(pool.get(std::future::pending));
+            assert!(poll!(&mut connecting).is_pending());
+            let mut waiting = pin!(pool.get(|| async { Ok(1) }));
+            assert!(poll!(&mut waiting).is_pending());
+        }
+        assert_eq!(*pool.get(|| async { Ok(2) }).await.unwrap(), 2);
     }
 }

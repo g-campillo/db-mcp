@@ -12,7 +12,6 @@ use anyhow::{Result, bail};
 
 use crate::drivers::{SqlDriver, resolve_driver};
 use crate::duration::parse_go_duration;
-use crate::js::js_trim;
 use crate::paths::app_config_dir;
 use crate::permissions::{PermSet, parse_perms};
 
@@ -23,6 +22,8 @@ use crate::permissions::{PermSet, parse_perms};
 #[derive(Clone)]
 pub struct ResolvedConfig {
     pub name: String,
+    /// Non-secret, operator-supplied name used in tool descriptions and logs.
+    pub label: String,
     /// DB_DRIVER as given, trimmed.
     pub driver: String,
     pub host: String,
@@ -38,6 +39,8 @@ pub struct ResolvedConfig {
     pub dsn_cmd: String,
     pub allow_unfiltered_writes: bool,
     pub max_rows: usize,
+    pub max_rows_affected: Option<u64>,
+    pub compact: bool,
     pub max_cell_bytes: usize,
     /// 0 disables the result byte cap.
     pub max_result_bytes: usize,
@@ -46,6 +49,28 @@ pub struct ResolvedConfig {
     pub display_name: &'static str,
     pub perms: PermSet,
     pub timeout: Duration,
+    pub secret_timeout: Duration,
+}
+
+fn timeout(key: &str, text: &str, default_secs: u64) -> Result<Duration> {
+    if text.is_empty() {
+        return Ok(Duration::from_secs(default_secs));
+    }
+    parse_go_duration(text)
+        .ok()
+        .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok())
+        .filter(|d| !d.is_zero() && d.as_millis() <= i32::MAX as u128)
+        .ok_or_else(|| anyhow::anyhow!("invalid {key} (use a duration like 30s)"))
+}
+
+fn bytes(key: &str, text: &str, default: usize, min: usize) -> Result<usize> {
+    if text.is_empty() {
+        return Ok(default);
+    }
+    match text.parse::<usize>() {
+        Ok(n) if n == 0 || n >= min => Ok(n),
+        _ => bail!("invalid {key} (use at least {min} bytes, or 0 to disable)"),
+    }
 }
 
 /// Builds the connection config from environment lookups. Never touches the
@@ -56,7 +81,7 @@ pub struct ResolvedConfig {
 /// fixed map, so the ambient environment cannot leak in.
 pub fn load_config(env: impl Fn(&str) -> Option<String>) -> Result<ResolvedConfig> {
     let raw = |k: &str| env(k).unwrap_or_default();
-    let trimmed = |k: &str| js_trim(&raw(k)).to_owned();
+    let trimmed = |k: &str| raw(k).trim().trim_matches('\u{feff}').trim().to_owned();
 
     let driver = trimmed("DB_DRIVER");
     if driver.is_empty() {
@@ -148,17 +173,29 @@ pub fn load_config(env: impl Fn(&str) -> Option<String>) -> Result<ResolvedConfi
 
     let perms = parse_perms(&raw("DB_PERMISSIONS"))?;
 
-    let mut timeout = Duration::from_secs(30);
-    let timeout_text = trimmed("DB_QUERY_TIMEOUT");
-    if !timeout_text.is_empty() {
-        let parsed = parse_go_duration(&timeout_text)
-            .ok()
-            .filter(|ms| ms.is_finite() && *ms > 0.0)
-            .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok());
-        let Some(parsed) = parsed else {
-            bail!("invalid query_timeout \"{timeout_text}\" (use a Go duration like 30s)");
-        };
-        timeout = parsed;
+    let secret_timeout = timeout("DB_SECRET_TIMEOUT", &trimmed("DB_SECRET_TIMEOUT"), 15)?;
+    let timeout = timeout("DB_QUERY_TIMEOUT", &trimmed("DB_QUERY_TIMEOUT"), 30)?;
+    let max_result_bytes = bytes(
+        "DB_MAX_RESULT_BYTES",
+        &trimmed("DB_MAX_RESULT_BYTES"),
+        262_144,
+        1024,
+    )?;
+    let max_cell_bytes = bytes("DB_MAX_CELL_BYTES", &trimmed("DB_MAX_CELL_BYTES"), 8192, 64)?;
+    let max_rows_affected = match trimmed("DB_MAX_ROWS_AFFECTED").as_str() {
+        "" => None,
+        n => Some(n.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!("invalid DB_MAX_ROWS_AFFECTED (use a nonnegative integer)")
+        })?),
+    };
+    let compact = match trimmed("DB_RESULT_FORMAT").as_str() {
+        "" | "objects" => false,
+        "compact" => true,
+        _ => bail!("invalid DB_RESULT_FORMAT (use objects or compact)"),
+    };
+    let label = trimmed("DB_LABEL");
+    if label.len() > 128 || label.chars().any(char::is_control) {
+        bail!("DB_LABEL must be a single line of at most 128 bytes");
     }
 
     // DSN mode leaves the discrete fields empty; they are informational only.
@@ -168,7 +205,12 @@ pub fn load_config(env: impl Fn(&str) -> Option<String>) -> Result<ResolvedConfi
     }
 
     Ok(ResolvedConfig {
-        name: "default".to_owned(),
+        name: if label.is_empty() {
+            "default".to_owned()
+        } else {
+            label.clone()
+        },
+        label,
         driver,
         host,
         port,
@@ -181,12 +223,15 @@ pub fn load_config(env: impl Fn(&str) -> Option<String>) -> Result<ResolvedConfi
         dsn_cmd,
         allow_unfiltered_writes,
         max_rows,
-        max_cell_bytes: 8192,
-        max_result_bytes: 0,
+        max_cell_bytes,
+        max_result_bytes,
+        max_rows_affected,
+        compact,
         sql_driver: info.sql_driver,
         display_name: info.display_name,
         perms,
         timeout,
+        secret_timeout,
     })
 }
 
@@ -291,7 +336,49 @@ mod tests {
         .unwrap();
         assert_eq!(c.perms, set(&[Op::Read]));
         assert_eq!(c.max_rows, 500);
+        assert_eq!(c.max_result_bytes, 262_144);
+        assert_eq!(c.max_rows_affected, None);
+        assert!(!c.compact);
+        assert_eq!(c.secret_timeout, Duration::from_secs(15));
         assert!(!c.allow_unfiltered_writes);
+    }
+
+    #[test]
+    fn v2_limits_and_names_are_strict() {
+        let base = [("DB_DRIVER", "postgres"), ("DB_DSN", "postgres://h/d")];
+        let cfg = load(
+            &[
+                &base[..],
+                &[
+                    ("DB_LABEL", " billing-dev "),
+                    ("DB_MAX_ROWS_AFFECTED", "0"),
+                    ("DB_RESULT_FORMAT", "compact"),
+                    ("DB_MAX_RESULT_BYTES", "0"),
+                    ("DB_MAX_CELL_BYTES", "2048"),
+                    ("DB_SECRET_TIMEOUT", "500ms"),
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        assert_eq!(cfg.name, "billing-dev");
+        assert_eq!(cfg.max_rows_affected, Some(0));
+        assert!(cfg.compact);
+        assert_eq!(cfg.max_result_bytes, 0);
+        assert_eq!(cfg.max_cell_bytes, 2048);
+        assert_eq!(cfg.secret_timeout, Duration::from_millis(500));
+        for (k, v) in [
+            ("DB_MAX_ROWS_AFFECTED", "-1"),
+            ("DB_RESULT_FORMAT", "short"),
+            ("DB_MAX_CELL_BYTES", "1"),
+            ("DB_MAX_RESULT_BYTES", "1023"),
+            ("DB_LABEL", "a\nb"),
+            ("DB_QUERY_TIMEOUT", "0.1ns"),
+            ("DB_SECRET_TIMEOUT", "-1s"),
+        ] {
+            let error = load(&[base[0], base[1], (k, v)]).err().unwrap();
+            assert!(error.to_string().contains(k), "{error}");
+        }
     }
 
     #[test]
@@ -490,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn trims_values_as_javascript_does() {
+    fn trims_whitespace_and_byte_order_marks() {
         let c = load(&[
             ("DB_DRIVER", "\u{feff}postgres "),
             ("DB_HOST", "\u{feff}h\u{85}"),
@@ -499,7 +586,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(c.driver, "postgres");
-        assert_eq!(c.host, "h\u{85}");
+        assert_eq!(c.host, "h");
     }
 
     #[test]

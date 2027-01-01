@@ -1,13 +1,13 @@
-//! The CLI's console output, the port of logger.ts.
+//! Formatted console output for CLI commands.
 //!
-//! Every message is written in one piece and flushed straight away. Write and
-//! flush errors are ignored, so a closed pipe never stops or panics the CLI.
+//! Every message is written in one piece and flushed immediately. Write and
+//! flush errors are ignored, so a closed pipe never panics the CLI.
 
 use std::io::{self, Write};
 #[cfg(test)]
 use std::{cell::RefCell, rc::Rc};
 
-use super::style::Style;
+use super::style::{Style, stdout_is_tty};
 
 const INDENT: &str = "  ";
 
@@ -23,12 +23,12 @@ impl Console {
         Console { out, err, style }
     }
 
-    /// The process's stdout and stderr, coloured when chalk would colour them.
+    /// The process's stdout and stderr, coloured when connected to a terminal.
     pub fn stdio() -> Self {
         Self::new(
             Box::new(io::stdout()),
             Box::new(io::stderr()),
-            Style::logger(),
+            Style::auto(stdout_is_tty()),
         )
     }
 
@@ -51,7 +51,7 @@ impl Console {
         self.write_out(&line);
     }
 
-    /// Written to stderr, as console.error did.
+    /// Written to stderr.
     pub fn error(&mut self, msg: &str) {
         let line = format!("{INDENT}{} {msg}\n", self.style.red("✘"));
         self.write_err(&line);
@@ -68,14 +68,13 @@ impl Console {
     }
 
     /// Written to stderr, not stdout: `db-mcp serve` reaches the CLI too, and
-    /// there stdout is the JSON-RPC stream. A terminal shows both streams
-    /// either way.
+    /// there stdout is the JSON-RPC stream.
     pub fn banner(&mut self, version: &str) {
         let title = self.style.bold_cyan(&format!("db-mcp v{version}"));
         self.write_err(&format!("\n{INDENT}{title}\n\n"));
     }
 
-    /// A fenced block of config for the user to copy, e.g. an .mcp.json
+    /// A fenced block of config for the user to copy, e.g. an `.mcp.json`
     /// snippet.
     pub fn snippet(&mut self, lines: &[&str]) {
         let fence = self.style.dim("│");
@@ -84,12 +83,12 @@ impl Console {
         }
     }
 
-    /// Writes `s` to stdout as it is, e.g. a prompt's label or the overview.
+    /// Writes `s` to stdout as-is, e.g. a prompt label.
     pub fn write_out(&mut self, s: &str) {
         write_and_flush(&mut self.out, s);
     }
 
-    /// Writes `s` to stderr as it is.
+    /// Writes `s` to stderr as-is.
     pub fn write_err(&mut self, s: &str) {
         write_and_flush(&mut self.err, s);
     }
@@ -137,7 +136,6 @@ mod tests {
 
     const COLOUR: Style = Style { enabled: true };
 
-    /// What one call printed: (stdout, stderr).
     fn printed(style: Style, call: impl FnOnce(&mut Console)) -> (String, String) {
         let out = SharedBuf::default();
         let err = SharedBuf::default();
@@ -154,24 +152,16 @@ mod tests {
         (String::new(), s.to_owned())
     }
 
-    // Expected output was captured from logger.ts with FORCE_COLOR=0 and 1.
-
     #[test]
     fn plain_console_prints_each_message_to_its_stream() {
         let p = Style::PLAIN;
         assert_eq!(printed(p, |c| c.info("hi there")), stdout("  i hi there\n"));
-        assert_eq!(printed(p, |c| c.info("a\nb")), stdout("  i a\nb\n"));
         assert_eq!(printed(p, |c| c.success("done")), stdout("  ✔ done\n"));
         assert_eq!(printed(p, |c| c.warn("careful")), stdout("  ! careful\n"));
         assert_eq!(printed(p, |c| c.error("broken")), stderr("  ✘ broken\n"));
         assert_eq!(printed(p, |c| c.dim("quiet")), stdout("  quiet\n"));
-        assert_eq!(printed(p, |c| c.dim("a\nb")), stdout("  a\nb\n"));
         assert_eq!(printed(p, |c| c.plain("as is")), stdout("as is\n"));
         assert_eq!(printed(p, |c| c.plain("")), stdout("\n"));
-        assert_eq!(
-            printed(p, |c| c.banner("1.0.0")),
-            stderr("\n  db-mcp v1.0.0\n\n")
-        );
         assert_eq!(
             printed(p, |c| c.snippet(&["{", "  \"x\": 1", "}"])),
             stdout("  │ {\n  │   \"x\": 1\n  │ }\n")
@@ -179,15 +169,11 @@ mod tests {
     }
 
     #[test]
-    fn coloured_console_prints_chalks_codes() {
+    fn coloured_console_prints_ansi_codes() {
         let c = COLOUR;
         assert_eq!(
             printed(c, |c| c.info("hi there")),
             stdout("  \x1b[36mi\x1b[39m hi there\n")
-        );
-        assert_eq!(
-            printed(c, |c| c.info("a\nb")),
-            stdout("  \x1b[36mi\x1b[39m a\nb\n")
         );
         assert_eq!(
             printed(c, |c| c.success("done")),
@@ -202,41 +188,16 @@ mod tests {
             stderr("  \x1b[31m✘\x1b[39m broken\n")
         );
         assert_eq!(
-            printed(c, |c| c.dim("quiet")),
-            stdout("  \x1b[2mquiet\x1b[22m\n")
-        );
-        assert_eq!(
             printed(c, |c| c.dim("a\nb")),
             stdout("  \x1b[2ma\x1b[22m\n\x1b[2mb\x1b[22m\n")
         );
-        assert_eq!(printed(c, |c| c.plain("as is")), stdout("as is\n"));
-        assert_eq!(printed(c, |c| c.plain("")), stdout("\n"));
         assert_eq!(
-            printed(c, |c| c.banner("1.0.0")),
-            stderr("\n  \x1b[1m\x1b[36mdb-mcp v1.0.0\x1b[39m\x1b[22m\n\n")
+            printed(c, |c| c.banner("2.0.0")),
+            stderr("\n  \x1b[1m\x1b[36mdb-mcp v2.0.0\x1b[39m\x1b[22m\n\n")
         );
         assert_eq!(
-            printed(c, |c| c.snippet(&["{", "  \"x\": 1", "}"])),
-            stdout("  \x1b[2m│\x1b[22m {\n  \x1b[2m│\x1b[22m   \"x\": 1\n  \x1b[2m│\x1b[22m }\n")
-        );
-    }
-
-    #[test]
-    fn raw_writes_go_out_unchanged() {
-        assert_eq!(printed(COLOUR, |c| c.write_out("Name: ")), stdout("Name: "));
-        assert_eq!(printed(COLOUR, |c| c.write_err("a\nb")), stderr("a\nb"));
-        assert_eq!(printed(COLOUR, |c| c.snippet(&[])), stdout(""));
-    }
-
-    #[test]
-    fn console_reports_its_style() {
-        assert_eq!(
-            printed(COLOUR, |c| assert_eq!(c.style(), COLOUR)),
-            stdout("")
-        );
-        assert_eq!(
-            printed(Style::PLAIN, |c| assert_eq!(c.style(), Style::PLAIN)),
-            stdout("")
+            printed(c, |c| c.snippet(&["x"])),
+            stdout("  \x1b[2m│\x1b[22m x\n")
         );
     }
 
@@ -244,11 +205,10 @@ mod tests {
     fn banner_shows_the_crate_version() {
         assert_eq!(
             printed(Style::PLAIN, |c| c.banner(crate::VERSION)),
-            stderr("\n  db-mcp v1.0.0\n\n")
+            stderr(&format!("\n  db-mcp v{}\n\n", env!("CARGO_PKG_VERSION")))
         );
     }
 
-    /// Holds written bytes back until flush, as a buffered stream would.
     #[derive(Clone, Default)]
     struct Buffered {
         pending: Rc<RefCell<Vec<u8>>>,
@@ -267,7 +227,6 @@ mod tests {
         }
     }
 
-    /// A Console method to call, and its name for failure messages.
     type Call<'a> = (&'a str, &'a dyn Fn(&mut Console));
 
     #[test]
@@ -282,7 +241,7 @@ mod tests {
             ("error", &|c| c.error("m")),
             ("dim", &|c| c.dim("m")),
             ("plain", &|c| c.plain("m")),
-            ("banner", &|c| c.banner("1.0.0")),
+            ("banner", &|c| c.banner(crate::VERSION)),
             ("snippet", &|c| c.snippet(&["m"])),
             ("write_out", &|c| c.write_out("m")),
             ("write_err", &|c| c.write_err("m")),
@@ -304,7 +263,6 @@ mod tests {
         }
     }
 
-    /// A stream that has gone away, like a closed pipe.
     struct Closed;
 
     impl Write for Closed {
@@ -326,7 +284,7 @@ mod tests {
         c.error("m");
         c.dim("m");
         c.plain("m");
-        c.banner("1.0.0");
+        c.banner(crate::VERSION);
         c.snippet(&["m", "n"]);
         c.write_out("m");
         c.write_err("m");

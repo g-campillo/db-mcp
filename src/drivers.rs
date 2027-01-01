@@ -1,10 +1,7 @@
 //! Driver identity: the user-facing name in DB_DRIVER, the internal driver key
 //! used to branch catalog SQL and placeholder syntax, and the default port.
 
-use crate::js::js_trim;
-
-/// Internal driver key. The variants keep the Go build's driver names, so the
-/// ported catalog SQL reads the same way it always has.
+/// Internal driver key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlDriver {
     Pgx,
@@ -25,7 +22,12 @@ pub struct DriverInfo {
 /// Maps a user-facing driver name or alias to its internal key, display label
 /// and default port. Returns `None` for an unknown driver.
 pub fn resolve_driver(driver: &str) -> Option<DriverInfo> {
-    let (sql_driver, display_name, default_port) = match js_trim(driver).to_lowercase().as_str() {
+    let (sql_driver, display_name, default_port) = match driver
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "postgres" | "postgresql" => (SqlDriver::Pgx, "postgres", 5432),
         "sqlserver" | "mssql" => (SqlDriver::SqlServer, "sqlserver", 1433),
         "oracle" => (SqlDriver::Oracle, "oracle", 1521),
@@ -72,11 +74,10 @@ mod tests {
         assert!(resolve_driver("mysql").is_none());
     }
 
-    /// JavaScript's trim() strips a byte order mark and keeps U+0085.
     #[test]
-    fn trims_as_javascript_does() {
+    fn accepts_unicode_whitespace_and_bom() {
         let bom = resolve_driver("\u{feff}postgres").map(|i| i.sql_driver);
         assert_eq!(bom, Some(SqlDriver::Pgx));
-        assert!(resolve_driver("postgres\u{85}").is_none());
+        assert!(resolve_driver("postgres\u{85}").is_some());
     }
 }

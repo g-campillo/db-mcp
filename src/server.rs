@@ -1,5 +1,4 @@
-//! Serves MCP over stdio for the one database this process is configured
-//! for, the port of the TypeScript build's src/server.ts.
+//! Serves MCP over stdio for a single database.
 //!
 //! Stdout carries the JSON-RPC stream, so nothing here may write to it. All
 //! diagnostics go to stderr.
@@ -20,10 +19,7 @@ use crate::config::{load_config_from_env, warn_stale_global_config};
 use crate::connection::Connection;
 use crate::tools::{self, ToolState, tool_definitions};
 
-/// The MCP server: the five tools over the shared connection and audit log.
-///
-/// It does not implement `get_tool`, so rmcp leaves argument validation to
-/// [`tools::call`], which words it as the TypeScript SDK did.
+/// The tool list is fixed for the lifetime of this process.
 pub struct DbMcpServer {
     state: Arc<ToolState>,
     tools: Vec<Tool>,
@@ -38,11 +34,7 @@ impl DbMcpServer {
 
 impl ServerHandler for DbMcpServer {
     fn get_info(&self) -> ServerConfig {
-        // The TypeScript SDK advertised listChanged for its tools.
-        let capabilities = ServerCapabilities::builder()
-            .enable_tools()
-            .enable_tool_list_changed()
-            .build();
+        let capabilities = ServerCapabilities::builder().enable_tools().build();
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("db-mcp", crate::VERSION))
     }
@@ -58,10 +50,19 @@ impl ServerHandler for DbMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        match tools::call(&self.state, &request.name, request.arguments.as_ref()).await {
-            Some((text, is_error)) => Ok(tool_result(text, is_error).into()),
+        match tools::call(
+            &self.state,
+            &request.name,
+            request.arguments.as_ref(),
+            context.ct,
+        )
+        .await
+        {
+            Some(result) => {
+                Ok(tool_result(result, self.state.conn().cfg().max_result_bytes).into())
+            }
             None => Err(ErrorData::invalid_params(
                 format!("Tool {} not found", request.name),
                 None,
@@ -70,22 +71,28 @@ impl ServerHandler for DbMcpServer {
     }
 }
 
-/// A tool's text as a result. The TypeScript SDK sent `isError` only on
-/// errors.
-fn tool_result(text: String, is_error: bool) -> CallToolResult {
-    let content = vec![ContentBlock::text(text)];
-    if is_error {
-        return CallToolResult::error(content);
+fn tool_result(result: Result<serde_json::Value>, limit: usize) -> CallToolResult {
+    match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(e) => {
+            let mut message = crate::errors::error_message(&e);
+            if limit > 0 && message.len() > limit {
+                message = format!(
+                    "{}…",
+                    crate::db::normalize::truncate_utf8(&message, limit.saturating_sub(3))
+                );
+            }
+            CallToolResult::error(vec![ContentBlock::text(message)])
+        }
     }
-    let mut result = CallToolResult::success(content);
-    result.is_error = None;
-    result
 }
 
 /// Serves MCP on stdin and stdout until the client disconnects (stdin
 /// ends) or SIGINT or SIGTERM arrives, then closes the connection. Input
 /// that ends before initialization is a normal end too.
 pub async fn run_server() -> Result<()> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     warn_stale_global_config();
 
     let cfg = load_config_from_env()?;
@@ -96,8 +103,6 @@ pub async fn run_server() -> Result<()> {
     let auditor = Auditor::open_from_env()?.map(Arc::new);
     let server = DbMcpServer::new(Arc::new(ToolState::new(conn.clone(), auditor)));
 
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
     let shutdown = async {
         tokio::select! {
             _ = interrupt.recv() => {}
@@ -144,15 +149,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_success_result_leaves_is_error_out() {
-        let value = serde_json::to_value(tool_result("{}".to_owned(), false)).unwrap();
+    fn success_includes_structured_and_text_content() {
+        let value = serde_json::to_value(tool_result(Ok(json!({})), 1024)).unwrap();
         assert_eq!(value["content"], json!([{"type": "text", "text": "{}"}]));
-        assert!(value.get("isError").is_none(), "{value}");
+        assert_eq!(value["structuredContent"], json!({}));
+        assert_ne!(value["isError"], true);
     }
 
     #[test]
     fn an_error_result_says_so() {
-        let value = serde_json::to_value(tool_result("boom".to_owned(), true)).unwrap();
+        let value = serde_json::to_value(tool_result(Err(anyhow::anyhow!("boom")), 1024)).unwrap();
         assert_eq!(value["content"], json!([{"type": "text", "text": "boom"}]));
         assert_eq!(value["isError"], true);
     }
