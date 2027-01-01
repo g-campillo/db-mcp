@@ -214,7 +214,8 @@ impl PostgresAdapter {
     /// Runs one statement in its own transaction. Nothing is committed unless
     /// all of it succeeded: a failure, a cancellation or dropping this future
     /// rolls back, and the server is asked to stop a statement still running.
-    /// The connection goes back to the pool only after the transaction ends.
+    /// The connection goes back to the pool only after a read is rolled back;
+    /// one that ran a write is closed.
     async fn run(&self, run: Run<'_>) -> Result<QueryResult> {
         let mut client = tokio::select! {
             biased;
@@ -282,7 +283,10 @@ impl PostgresAdapter {
             Ok(Err(err)) => bail!("{OUTCOME_UNKNOWN}: {}", pg_error(err)),
             Err(_) => bail!("{OUTCOME_UNKNOWN}: timed out waiting for the commit"),
         }
-        client.release();
+        // Not released: the commit also kept any session setting the write
+        // changed. standard_conforming_strings=off would make the server read
+        // later statements differently from the permission scanner. Resetting
+        // here instead could be cancelled, misreporting a committed write.
         Ok(result)
     }
 
@@ -1669,6 +1673,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.rows[0]["strings"], "on");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs Postgres: DB_MCP_TEST_PG_DSN"]
+    async fn live_session_settings_from_a_write_do_not_affect_later_statements() {
+        let db = live(&[]).await;
+        db.setup("DROP TABLE IF EXISTS pg_session; CREATE TABLE pg_session (v text)")
+            .await;
+        let settings = || async {
+            db.run_read("SELECT current_setting('standard_conforming_strings') AS strings, current_setting('statement_timeout') AS timeout")
+                .await
+                .unwrap()
+                .rows
+        };
+        let before = settings().await;
+        assert_eq!(before, [json!({"strings": "on", "timeout": "30s"})]);
+        let written = db
+            .run_write("INSERT INTO pg_session VALUES (set_config('standard_conforming_strings', 'off', false)), (set_config('statement_timeout', '0', false))")
+            .await
+            .unwrap();
+        assert_eq!(written.rows_affected, Some(2));
+        assert_eq!(settings().await, before);
+        db.setup("DROP TABLE pg_session").await;
     }
 
     #[tokio::test]

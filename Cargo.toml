@@ -31,13 +31,13 @@ percent-encoding = "2.3.2"
 postgres-native-tls = "0.5.3"
 rmcp = { version = "3.11.0", features = ["server", "transport-io"] }
 rpassword = "7.5.5"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["arbitrary_precision", "preserve_order", "unbounded_depth"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.158", features = ["arbitrary_precision", "preserve_order", "unbounded_depth"] }
 tiberius = { version = "0.13.0", default-features = false, features = ["tds80", "native-tls", "sql-browser-tokio"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-std", "io-util", "process", "signal"] }
 tokio-postgres = "0.7.18"
 tokio-util = { version = "0.7.20", features = ["compat", "rt"] }
-url = "2.5.8"
+url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
