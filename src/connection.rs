@@ -168,7 +168,7 @@ impl Connection {
     }
 
     /// Closes the open adapter, if any, and abandons an open in progress,
-    /// whose callers get an error. Waits at most [`CLOSE_TIMEOUT`].
+    /// whose callers get an error. Waits at most five seconds for shutdown.
     pub async fn close(&self) {
         let adapter = {
             let mut slot = self.slot();

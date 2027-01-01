@@ -255,7 +255,7 @@ For macOS Keychain entries under `db-mcp/<name>`:
 ## Development and local CI
 
 ```sh
-scripts/check.sh                 # formatting, Clippy and offline tests
+scripts/check.sh                 # formatting, Clippy, rustdoc and offline tests
 cargo build --locked --release --bin db-mcp
 scripts/live.sh postgres         # Docker, PostgreSQL 16
 ```
