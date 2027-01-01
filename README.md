@@ -263,7 +263,10 @@ scripts/live.sh postgres         # Docker, PostgreSQL 16
 Live tests write data. The script creates a disposable loopback-only
 container, checks a random fixture marker, exercises all seven tools over
 stdio, runs the matching adapter tests and removes the container. Avoid an
-unfiltered `cargo test -- --ignored`: it includes a real Keychain test.
+unfiltered `cargo test -- --ignored`: the database tests require disposable
+fixtures. macOS CI verifies add, update, list, rename and delete against a
+temporary Keychain in a single-use VM. The test checks the default Keychain
+path before it writes.
 The `smoke` client is available only with `--features smoke`.
 
 Review the [Oracle Free Use Terms](https://www.oracle.com/downloads/licenses/oracle-free-license.html)

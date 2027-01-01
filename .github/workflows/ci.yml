@@ -33,6 +33,22 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: scripts/check.sh
+      - name: Test Keychain operations in the disposable macOS VM
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          # This VM runs one job. Use a fresh keychain for both Security.framework
+          # and /usr/bin/security, including the default destination for writes.
+          keychain="$RUNNER_TEMP/db-mcp-test.keychain-db"
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$keychain"
+          trap 'security delete-keychain "$keychain"' EXIT
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          DB_MCP_TEST_KEYCHAIN="$keychain" cargo test --locked --all-features --lib \
+            keychain::tests::live_round_trip -- --ignored --exact
       - name: PostgreSQL 16 live adapter and MCP smoke tests
         if: runner.os == 'Linux'
         run: scripts/live.sh postgres

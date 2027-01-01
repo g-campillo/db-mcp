@@ -608,25 +608,31 @@ mod tests {
         );
     }
 
-    /// Deletes the throwaway items however the test ends, so a failed
-    /// assertion cannot leave anything behind in the login Keychain.
-    struct Cleanup<'a>(&'a [&'a str]);
-
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            for name in self.0 {
-                let _ = delete_connection(name);
-            }
-        }
-    }
-
+    #[cfg(target_os = "macos")]
     #[test]
-    #[ignore = "writes to the login Keychain; run with: cargo test keychain:: -- --ignored"]
+    #[ignore = "requires the disposable macOS CI keychain"]
     fn live_round_trip() {
-        let name = format!("zz-rust-selftest-{}", std::process::id());
+        // Refuse to write to an ordinary login keychain, even with --ignored.
+        let expected = std::path::PathBuf::from(
+            std::env::var_os("DB_MCP_TEST_KEYCHAIN").expect("set up a disposable keychain first"),
+        );
+        assert!(expected.ends_with("db-mcp-test.keychain-db"));
+        let current = Command::new(SECURITY_BIN)
+            .args(["default-keychain", "-d", "user"])
+            .output()
+            .unwrap();
+        assert!(current.status.success());
+        let path = std::str::from_utf8(&current.stdout)
+            .unwrap()
+            .trim()
+            .trim_matches('"');
+        assert_eq!(
+            std::fs::canonicalize(path).unwrap(),
+            expected.canonicalize().unwrap()
+        );
+
+        let name = format!("zz-rust-selftest-{}", uuid::Uuid::new_v4());
         let renamed = format!("{name}-renamed");
-        let names = [name.as_str(), renamed.as_str()];
-        let _cleanup = Cleanup(&names);
         let dsn = "postgres://u:p%40ss w@h:5432/db?sslmode=disable";
 
         assert!(!connection_exists(&name).unwrap());
@@ -644,10 +650,7 @@ mod tests {
         delete_connection(&renamed).unwrap();
         assert_eq!(read_connection(&renamed).unwrap(), None);
         let listed = list_connections().unwrap();
-        assert!(
-            !listed.contains(&name) && !listed.contains(&renamed),
-            "{listed:?}"
-        );
+        assert!(!listed.contains(&name) && !listed.contains(&renamed));
 
         // Deleting a missing item reports missing cleanly.
         let err = delete_connection(&renamed).unwrap_err().to_string();
