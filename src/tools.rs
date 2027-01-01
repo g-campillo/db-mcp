@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use crate::audit::{AuditRecord, Auditor};
 use crate::config::ResolvedConfig;
 use crate::connection::Connection;
-use crate::db::{DbAdapter, QueryResult};
+use crate::db::{DbAdapter, QueryResult, SectionResult};
 use crate::errors::error_message;
 use crate::js::js_trim;
 use crate::json::stringify_pretty;
@@ -375,7 +375,31 @@ async fn describe_table(state: &ToolState, table: &str, schema: &str) -> Outcome
     }
     let db = state.adapter().await?;
     read_gate(&*db)?;
-    catalog(db.describe_table(table, schema)).await
+    let sections = db.describe_table(table, schema).await;
+    if sections.as_ref().is_ok_and(no_such_table) {
+        return Err(table_not_found(table, schema));
+    }
+    catalog(std::future::ready(sections)).await
+}
+
+/// Whether a describe_table answer found no table: its "columns" section
+/// has no rows. Every adapter answers a table it cannot see with empty
+/// sections, which told the agent nothing.
+fn no_such_table(sections: &SectionResult) -> bool {
+    sections
+        .0
+        .iter()
+        .any(|(name, result)| name == "columns" && result.row_count == 0)
+}
+
+/// The error for a table describe_table cannot find. It names the schema
+/// when one was given and points to search_schema to find the right name.
+fn table_not_found(table: &str, schema: &str) -> String {
+    if js_trim(schema).is_empty() {
+        format!("table \"{table}\" not found; try search_schema")
+    } else {
+        format!("table \"{table}\" not found in schema \"{schema}\"; try search_schema")
+    }
 }
 
 async fn search_schema(state: &ToolState, pattern: &str, kind: &str, schema: &str) -> Outcome {
@@ -420,7 +444,6 @@ mod tests {
     use super::*;
     use crate::config::load_config;
     use crate::connection::Opener;
-    use crate::db::SectionResult;
     use crate::db::rows::affected_result;
 
     /// The config for exactly these variables, so the ambient environment
@@ -488,12 +511,19 @@ mod tests {
             )
         }
         async fn describe_table(&self, table: &str, schema: &str) -> Result<SectionResult> {
+            // "missing" stands for a table the database does not have: the
+            // adapters answer it with empty sections.
+            let columns = match table {
+                "missing" => QueryResult {
+                    rows: Vec::new(),
+                    row_count: 0,
+                    ..result("column_name", json!("id"))
+                },
+                _ => result("column_name", json!("id")),
+            };
             self.answer(
                 format!("describe_table {table:?} {schema:?}"),
-                SectionResult(vec![(
-                    "columns".to_owned(),
-                    result("column_name", json!("id")),
-                )]),
+                SectionResult(vec![("columns".to_owned(), columns)]),
             )
         }
         async fn search_schema(
@@ -897,6 +927,50 @@ mod tests {
             ]
         );
         // Catalog calls run fixed SQL and are not audited.
+        assert!(h.audit().is_empty());
+    }
+
+    #[tokio::test]
+    async fn describe_table_reports_a_table_it_cannot_find() {
+        let h = Harness::new("read");
+        assert_eq!(
+            h.call("describe_table", json!({"table": "missing"})).await,
+            error("table \"missing\" not found; try search_schema")
+        );
+        assert_eq!(
+            h.call(
+                "describe_table",
+                json!({"table": "missing", "schema": "sales"})
+            )
+            .await,
+            error("table \"missing\" not found in schema \"sales\"; try search_schema")
+        );
+        // A blank schema counts as none.
+        assert_eq!(
+            h.call(
+                "describe_table",
+                json!({"table": "missing", "schema": "  "})
+            )
+            .await,
+            error("table \"missing\" not found; try search_schema")
+        );
+        // A table that exists still gets its sections.
+        let (text, is_error) = h.call("describe_table", json!({"table": "widgets"})).await;
+        assert!(!is_error);
+        assert!(
+            text.starts_with("{\n  \"columns\": {\n    \"columns\": [\n"),
+            "{text}"
+        );
+        assert_eq!(
+            h.calls(),
+            [
+                "describe_table \"missing\" \"\"",
+                "describe_table \"missing\" \"sales\"",
+                "describe_table \"missing\" \"  \"",
+                "describe_table \"widgets\" \"\"",
+            ]
+        );
+        // Catalog calls are not audited.
         assert!(h.audit().is_empty());
     }
 

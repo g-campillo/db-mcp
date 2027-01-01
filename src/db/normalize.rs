@@ -3,6 +3,8 @@
 //! src/db/normalize.ts, plus how JSON.stringify wrote the driver values that
 //! normalize left alone.
 
+use std::fmt::Write as _;
+
 use chrono::{
     DateTime, Datelike, MappedLocalTime, NaiveDateTime, Offset, TimeDelta, TimeZone, Timelike, Utc,
 };
@@ -18,7 +20,8 @@ pub enum Cell {
     Bool(bool),
     Number(f64),
     Text(String),
-    /// A Node Buffer.
+    /// Binary data, a Node Buffer in the TypeScript build: [`normalize`]
+    /// writes it as hex, [`raw_json`] as a Buffer.
     Bytes(Vec<u8>),
     /// A JS Date.
     Timestamp(DateTime<Utc>),
@@ -28,19 +31,35 @@ pub enum Cell {
     List(Vec<Cell>),
 }
 
-/// normalize.ts: Bytes -> UTF-8 (lossy) then capped like Text; Text capped;
-/// Timestamp -> [`iso_millis`]; Number -> [`js_number`]; Null/Bool as is;
-/// Json as is; List -> Array of [`raw_json`] (normalize leaves arrays alone).
+/// normalize.ts, except for Bytes: Bytes -> "0x" and upper-case hex
+/// ([`hex`]), then capped like Text (normalize.ts decoded them as lossy
+/// UTF-8, which lost bytes); Text capped; Timestamp -> [`iso_millis`];
+/// Number -> [`js_number`]; Null/Bool as is; Json as is; List -> Array of
+/// [`raw_json`] (normalize leaves arrays alone).
 ///
 /// The cap is in UTF-8 bytes, 0 disabling it: a longer cell is cut at a
 /// character boundary and marked
 /// `"{truncate_utf8(s, max_cell)}... [truncated, {len} bytes total]"`.
+/// For Bytes the cap counts the hex string's bytes, "0x" included.
 pub fn normalize(cell: &Cell, max_cell: usize) -> Value {
     match cell {
         Cell::Text(s) => Value::String(cap(s, max_cell)),
-        Cell::Bytes(bytes) => Value::String(cap(&String::from_utf8_lossy(bytes), max_cell)),
+        Cell::Bytes(bytes) => Value::String(cap(&hex(bytes), max_cell)),
         other => raw_json(other),
     }
+}
+
+/// Bytes as "0x" and two upper-case hex digits per byte, as SQL Server
+/// prints binary. Every byte stays readable, so different values never
+/// give the same text (lossy UTF-8 turned invalid bytes into U+FFFD).
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(2 + 2 * bytes.len());
+    out.push_str("0x");
+    for byte in bytes {
+        // Writing to a String cannot fail.
+        let _ = write!(out, "{byte:02X}");
+    }
+    out
 }
 
 fn cap(s: &str, max_cell: usize) -> String {
@@ -81,6 +100,23 @@ pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+/// The most significant digits a double round-trips for every decimal.
+/// A database decimal with more comes back as its exact text, so an ID
+/// past 2^53 in a numeric(19,0) column keeps every digit.
+pub const MAX_NUMBER_DIGITS: usize = 15;
+
+/// The significant digits of plain decimal text (no exponent): the
+/// digits from the first non-zero digit to the last non-zero one. The
+/// sign, the decimal point and leading and trailing zeros do not count,
+/// so "1.5", "0.0015" and "150000000000000000000" have 2 and "0" has 0.
+pub fn significant_digits(decimal: &str) -> usize {
+    decimal
+        .trim_matches(|c: char| !c.is_ascii_digit() || c == '0')
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .count()
 }
 
 /// Date.prototype.toISOString: YYYY-MM-DDTHH:MM:SS.mmmZ, milliseconds
@@ -179,14 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn coerces_bytes_to_a_string() {
-        assert_eq!(
-            normalize(&Cell::Bytes(b"bytes".to_vec()), 100),
-            json!("bytes")
-        );
-    }
-
-    #[test]
     fn leaves_non_string_values_untouched() {
         assert_eq!(normalize(&Cell::Number(42.0), 5), json!(42));
         assert_eq!(normalize(&Cell::Null, 5), Value::Null);
@@ -235,19 +263,55 @@ mod tests {
         let long = "x".repeat(100);
         assert_eq!(normalize(&text(&long), 0), json!(long));
         assert_eq!(
-            normalize(&Cell::Bytes(long.clone().into_bytes()), 0),
-            json!(long)
+            normalize(&Cell::Bytes(vec![0xab; 100]), 0),
+            json!(format!("0x{}", "AB".repeat(100)))
+        );
+    }
+
+    // Not in normalize.test.ts: this build writes Bytes as hex, where
+    // normalize.ts decoded them as lossy UTF-8.
+
+    #[test]
+    fn writes_bytes_as_0x_and_upper_case_hex() {
+        assert_eq!(
+            normalize(&Cell::Bytes(vec![0xde, 0xad, 0xbe, 0xef]), 100),
+            json!("0xDEADBEEF")
+        );
+        assert_eq!(
+            normalize(&Cell::Bytes(b"bytes".to_vec()), 100),
+            json!("0x6279746573")
         );
     }
 
     #[test]
-    fn invalid_utf8_becomes_replacement_characters_before_capping() {
-        // Buffer.from([0x61, 0xff, 0xfe, 0x62, 0xe2, 0x82]).toString("utf8")
+    fn writes_empty_bytes_as_0x() {
+        assert_eq!(normalize(&Cell::Bytes(Vec::new()), 100), json!("0x"));
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_keep_every_byte() {
         let bytes = Cell::Bytes(vec![0x61, 0xff, 0xfe, 0x62, 0xe2, 0x82]);
-        assert_eq!(normalize(&bytes, 0), json!("a\u{fffd}\u{fffd}b\u{fffd}"));
+        assert_eq!(normalize(&bytes, 0), json!("0x61FFFE62E282"));
+        // Lossy UTF-8 turned both into U+FFFD.
+        assert_ne!(
+            normalize(&Cell::Bytes(vec![0xff]), 0),
+            normalize(&Cell::Bytes(vec![0xfe]), 0)
+        );
+    }
+
+    #[test]
+    fn caps_the_hex_string_of_bytes() {
+        let dead_beef = Cell::Bytes(vec![0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(
+            normalize(&dead_beef, 6),
+            json!("0xDEAD... [truncated, 10 bytes total]")
+        );
+        // No marker at exactly the cap.
+        assert_eq!(normalize(&dead_beef, 10), json!("0xDEADBEEF"));
+        let bytes = Cell::Bytes(vec![0x61, 0xff, 0xfe, 0x62, 0xe2, 0x82]);
         assert_eq!(
             normalize(&bytes, 5),
-            json!("a\u{fffd}... [truncated, 11 bytes total]")
+            json!("0x61F... [truncated, 14 bytes total]")
         );
     }
 
@@ -288,6 +352,21 @@ mod tests {
         assert_eq!(truncate_utf8("héllo", 100), "héllo");
         assert_eq!(truncate_utf8("🙂", 3), "");
         assert_eq!(truncate_utf8("abc", 0), "");
+    }
+
+    #[test]
+    fn significant_digits_count_from_the_first_to_the_last_non_zero_digit() {
+        assert_eq!(significant_digits("0"), 0);
+        assert_eq!(significant_digits("-0.000"), 0);
+        assert_eq!(significant_digits("1.5"), 2);
+        assert_eq!(significant_digits("150000000000000000000"), 2);
+        // 1e37
+        assert_eq!(significant_digits(&format!("1{}", "0".repeat(37))), 1);
+        assert_eq!(significant_digits("100.5"), 4);
+        assert_eq!(significant_digits("1.50000000000000000000"), 2);
+        assert_eq!(significant_digits("-0.00012345678901234567"), 17);
+        assert_eq!(significant_digits("123456789012345"), 15);
+        assert_eq!(significant_digits("9007199254740993"), 16);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::config::ResolvedConfig;
 use crate::db::normalize::{Cell, raw_json};
 use crate::db::oracle_values::{
     OracleKind, connect_hint, explain_hint, is_verifier_unsupported, kind_of, local_date_cell,
-    number_cell, unique_column_names, utc_date_cell,
+    number_cell, parse_float_cell, unique_column_names, utc_date_cell,
 };
 use crate::db::rows::{RawRow, RowCollector, affected_result};
 use crate::db::{DbAdapter, QueryResult, SectionResult};
@@ -430,7 +430,9 @@ fn json_value(value: JsonValue) -> Value {
     match value {
         JsonValue::Null => Value::Null,
         JsonValue::Boolean(b) => Value::Bool(b),
-        JsonValue::Number(n) => raw_json(&number_cell(&n.to_string())),
+        // JSON documents keep JavaScript numbers, as Postgres json/jsonb do;
+        // only NUMBER columns keep exact text.
+        JsonValue::Number(n) => raw_json(&parse_float_cell(&n.to_string())),
         JsonValue::BinaryFloat(x) => js_number(x.into()),
         JsonValue::BinaryDouble(x) => js_number(x),
         JsonValue::String(s) => Value::String(s),
@@ -821,6 +823,18 @@ mod tests {
                 date,
                 "<unsupported type DB_TYPE_INTERVAL_YM>"
             ])
+        );
+    }
+
+    #[test]
+    fn a_json_document_number_past_15_digits_stays_a_json_number() {
+        assert_eq!(
+            json_value(number("9007199254740993")),
+            json!(9_007_199_254_740_992u64)
+        );
+        assert_eq!(
+            json_cell(number("12345678901234567890")),
+            Cell::Json(json!(12_345_678_901_234_567_000.0))
         );
     }
 

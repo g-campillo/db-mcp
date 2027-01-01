@@ -70,6 +70,8 @@ pub trait DbAdapter: Send + Sync {
     async fn list_tables(&self, schema: &str) -> Result<QueryResult>;
 
     /// Columns, PK/unique constraints, foreign keys (both directions), indexes.
+    /// A table it cannot see gives empty sections; the describe_table tool
+    /// turns that into an error.
     async fn describe_table(&self, table: &str, schema: &str) -> Result<SectionResult>;
 
     /// Tables and/or columns matching a case-insensitive name substring.

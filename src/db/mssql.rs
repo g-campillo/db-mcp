@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::config::ResolvedConfig;
-use crate::db::normalize::Cell;
+use crate::db::normalize::{Cell, MAX_NUMBER_DIGITS, significant_digits};
 use crate::db::pool::{Pool, Pooled};
 use crate::db::rows::{RawRow, RowCollector, affected_result};
 use crate::db::{DbAdapter, QueryResult, SectionResult};
@@ -654,7 +654,9 @@ pub fn cell(data: ColumnData<'_>) -> Cell {
         ColumnData::Guid(v) => or_null(v, |g| Cell::Text(g.to_string().to_uppercase())),
         // CLR types (geography, geometry, hierarchyid) arrive as their bytes.
         ColumnData::Binary(v) => or_null(v, |b| Cell::Bytes(b.into_owned())),
-        ColumnData::Numeric(v) => or_null(v, |n| Cell::Number(numeric(n.value(), n.scale()))),
+        // decimal and numeric: the nearest double, or the exact text past 15
+        // significant digits.
+        ColumnData::Numeric(v) => or_null(v, |n| numeric_cell(n.value(), n.scale())),
         ColumnData::Xml(v) => or_null(v, |x| Cell::Text(x.into_owned().into_string())),
         ColumnData::DateTime(v) => or_null(v, |d| {
             let ms = js_round(f64::from(d.seconds_fragments()) * (3.0 + 1.0 / 3.0)) as i64;
@@ -704,29 +706,36 @@ fn time_millis(time: tiberius::time::Time) -> i64 {
     i64::try_from(hundred_ns / 10_000).unwrap_or(i64::MAX)
 }
 
-/// 10^0 to 10^38, as V8's Math.pow(10, n) gives them (each the double
-/// nearest the exact power).
-const POW10: [f64; 39] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
-    1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30, 1e31, 1e32,
-    1e33, 1e34, 1e35, 1e36, 1e37, 1e38,
-];
+/// A decimal or numeric value: the double nearest its exact text while
+/// the value has at most [`MAX_NUMBER_DIGITS`] significant digits, which a
+/// double round-trips; beyond that the exact text ([`decimal_text`]),
+/// where a double loses digits (decimal(38,0) 10^38 - 1 read as 1e38).
+/// Parsing the text, not tedious's word sums, also keeps high scales
+/// right: 0.1 in decimal(38,38) is 0.1, not 0.09999999999999999.
+fn numeric_cell(value: i128, scale: u8) -> Cell {
+    let text = decimal_text(value, scale);
+    if significant_digits(&text) > MAX_NUMBER_DIGITS {
+        return Cell::Text(text);
+    }
+    // decimal_text always parses; keep the text if it ever does not.
+    text.parse::<f64>().map_or(Cell::Text(text), Cell::Number)
+}
 
-/// tedious's readNumeric: the magnitude's four little-endian 32-bit words
-/// summed in doubles, d1 + 2^32 d2 + 2^64 d3 + 2^96 d4 from the left, then
-/// signed and divided by 10^scale.
-fn numeric(value: i128, scale: u8) -> f64 {
-    const TWO_32: f64 = 4_294_967_296.0;
-    let magnitude = value.unsigned_abs();
-    let word = |i: u32| f64::from((magnitude >> (32 * i)) as u32);
-    let unsigned =
-        word(0) + TWO_32 * word(1) + TWO_32 * TWO_32 * word(2) + TWO_32 * TWO_32 * TWO_32 * word(3);
-    let sign = if value < 0 { -1.0 } else { 1.0 };
-    let divisor = POW10
-        .get(usize::from(scale))
-        .copied()
-        .unwrap_or_else(|| 10f64.powi(i32::from(scale)));
-    unsigned * sign / divisor
+/// A decimal's exact text as SQL Server prints it: a minus sign when
+/// negative, the integer part ("0" at least), and for a scale above 0 a
+/// point and exactly `scale` fraction digits, trailing zeros kept.
+/// Not tiberius's Display, which writes "99.0" for 99 at scale 0.
+fn decimal_text(value: i128, scale: u8) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    // unsigned_abs: i128::MIN has no positive i128 to negate to.
+    let digits = value.unsigned_abs().to_string();
+    let scale = usize::from(scale);
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    let digits = format!("{digits:0>width$}", width = scale + 1);
+    let (int, frac) = digits.split_at(digits.len() - scale);
+    format!("{sign}{int}.{frac}")
 }
 
 /// JavaScript's Math.round: the nearest integer, halves rounded up.
@@ -1224,28 +1233,80 @@ mod tests {
     }
 
     #[test]
-    fn numerics_are_computed_as_tedious_computed_them() {
+    fn numerics_up_to_15_significant_digits_are_the_nearest_double() {
         let number = |value: i128, scale: u8| match cell(ColumnData::Numeric(Some(
             Numeric::new_with_scale(value, scale),
         ))) {
             Cell::Number(x) => x,
             other => panic!("{other:?}"),
         };
-        // Expected values printed by node through tedious's readUNumeric128LE.
+        // Each golden is the double nearest the exact decimal value.
         assert_eq!(number(1250, 2), 12.5);
         assert_eq!(number(-1250, 2), -12.5);
-        assert_eq!(
-            number(12345678901234567890123456789012345678, 0),
-            1.2345678901234568e37
-        );
-        assert_eq!(number(123456789012345678, 6), 123456789012.34567);
-        assert_eq!(number(18446744073709551615, 0), 18446744073709552000.0);
-        assert_eq!(
-            number(79228162514264337593543950335, 10),
-            7922816251426434000.0
-        );
-        assert_eq!(number(-99999999999999999999999999999999999999, 38), -1.0);
         assert_eq!(number(0, 4), 0.0);
+        assert_eq!(number(123456789012345, 0), 123456789012345.0);
+        // 1.5 in decimal(38,20): trailing zeros are not significant.
+        assert_eq!(number(150000000000000000000, 20), 1.5);
+        // High scales, which tedious read wrong (0.1 as 0.09999999999999999).
+        assert_eq!(number(10i128.pow(37), 38), 0.1);
+        assert_eq!(number(3 * 10i128.pow(37), 38), 0.3);
+        assert_eq!(number(7 * 10i128.pow(30), 31), 0.7);
+        assert_eq!(number(123456789012345, 15), 0.123456789012345);
+    }
+
+    #[test]
+    fn numerics_past_15_significant_digits_are_exact_text() {
+        let text = |value: i128, scale: u8| match cell(ColumnData::Numeric(Some(
+            Numeric::new_with_scale(value, scale),
+        ))) {
+            Cell::Text(s) => s,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            text(12345678901234567890123456789012345678, 0),
+            "12345678901234567890123456789012345678"
+        );
+        assert_eq!(text(123456789012345678, 6), "123456789012.345678");
+        assert_eq!(text(18446744073709551615, 0), "18446744073709551615");
+        assert_eq!(
+            text(79228162514264337593543950335, 10),
+            "7922816251426433759.3543950335"
+        );
+        assert_eq!(
+            text(-99999999999999999999999999999999999999, 38),
+            "-0.99999999999999999999999999999999999999"
+        );
+        assert_eq!(
+            text(99999999999999999999999999999999999999, 0),
+            "99999999999999999999999999999999999999"
+        );
+        // 2^53 + 1, which a double cannot hold: an ID in a numeric(19,0) column.
+        assert_eq!(text(9007199254740993, 0), "9007199254740993");
+    }
+
+    #[test]
+    fn decimal_text_writes_every_digit_of_the_scale() {
+        assert_eq!(
+            decimal_text(99999999999999999999999999999999999999, 0),
+            "99999999999999999999999999999999999999"
+        );
+        assert_eq!(
+            decimal_text(-12345678901234567890, 2),
+            "-123456789012345678.90"
+        );
+        assert_eq!(
+            decimal_text(12345678901234567, 20),
+            "0.00012345678901234567"
+        );
+        assert_eq!(decimal_text(1250, 2), "12.50");
+        assert_eq!(decimal_text(5, 3), "0.005");
+        assert_eq!(decimal_text(0, 0), "0");
+        assert_eq!(decimal_text(0, 2), "0.00");
+        // No panic: i128::MIN has no positive i128.
+        assert_eq!(
+            decimal_text(i128::MIN, 0),
+            "-170141183460469231731687303715884105728"
+        );
     }
 
     #[test]

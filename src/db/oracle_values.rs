@@ -9,12 +9,13 @@ use std::collections::HashMap;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use oracledb::ErrorKind;
 
-use crate::db::normalize::{Cell, local_to_utc_in};
+use crate::db::normalize::{Cell, MAX_NUMBER_DIGITS, local_to_utc_in, significant_digits};
 
 /// How a column's values are read, by the oracledb crate's database type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OracleKind {
-    /// A JavaScript number: [`number_cell`] of the NUMBER's decimal text.
+    /// [`number_cell`] of the NUMBER's decimal text: a number, or the exact
+    /// text past 15 significant digits.
     Number,
     /// A float32 widened to a JavaScript number.
     BinaryFloat,
@@ -66,13 +67,28 @@ pub fn kind_of(db_type_name: &str) -> OracleKind {
     }
 }
 
+/// A NUMBER column value: [`parse_float_cell`] of its decimal text (the
+/// crate's `OracleNumber` display, never an exponent), unless the text
+/// has more than [`MAX_NUMBER_DIGITS`] significant digits. Then the
+/// text itself, which a double would round: a numeric(19,0) ID past 2^53
+/// keeps every digit. Negative infinity (a minus sign and zeros) has no
+/// significant digits and positive infinity (a 1 and zeros) has one, so
+/// both still read as numbers.
+pub fn number_cell(text: &str) -> Cell {
+    if significant_digits(text) > MAX_NUMBER_DIGITS {
+        return Cell::Text(text.to_owned());
+    }
+    parse_float_cell(text)
+}
+
 /// A NUMBER as node-oracledb returned it: parseFloat of its decimal text
 /// (the crate's `OracleNumber` display). Text that is not a decimal number
-/// stays text.
+/// stays text. Numbers inside JSON documents still read this way, as
+/// Postgres json/jsonb numbers do.
 ///
 /// NUMBER's negative infinity, which node-oracledb read as "-1e126", is
 /// printed by the crate as a minus sign and zeros, read here as -1e126 too.
-pub fn number_cell(text: &str) -> Cell {
+pub fn parse_float_cell(text: &str) -> Cell {
     if let Some(zeros) = text.strip_prefix('-')
         && !zeros.is_empty()
         && zeros.bytes().all(|b| b == b'0')
@@ -336,9 +352,44 @@ mod tests {
         assert_eq!(number_cell("1.5"), Cell::Number(1.5));
         assert_eq!(number_cell("-0.001"), Cell::Number(-0.001));
         assert_eq!(number_cell("0"), Cell::Number(0.0));
+        assert_eq!(
+            number_cell("12345678901234567890"),
+            Cell::Text("12345678901234567890".to_owned())
+        );
+    }
+
+    #[test]
+    fn number_cell_keeps_numbers_past_15_significant_digits_as_text() {
+        for text in [
+            "9007199254740993",
+            "-12345678901234567.5",
+            "0.000123456789012345678",
+            "99999999999999999999999999999999999999",
+        ] {
+            assert_eq!(number_cell(text), Cell::Text(text.to_owned()), "{text:?}");
+        }
+        assert_eq!(
+            number_cell("123456789012345"),
+            Cell::Number(123_456_789_012_345.0)
+        );
+        assert_eq!(
+            number_cell("1234567890.12345"),
+            Cell::Number(1_234_567_890.123_45)
+        );
+        // Positive infinity, a 1 and 125 zeros, has one significant digit.
+        let infinity = format!("1{}", "0".repeat(125));
+        assert_eq!(number_cell(&infinity), Cell::Number(1e125));
+    }
+
+    #[test]
+    fn parse_float_cell_rounds_any_number_of_digits() {
         // parseFloat("12345678901234567890"), written by JSON.stringify.
-        let big = number_cell("12345678901234567890");
+        let big = parse_float_cell("12345678901234567890");
         assert_eq!(stringify_pretty(&raw_json(&big)), "12345678901234567000");
+        assert_eq!(
+            parse_float_cell("9007199254740993"),
+            Cell::Number(9_007_199_254_740_992.0)
+        );
     }
 
     #[test]
