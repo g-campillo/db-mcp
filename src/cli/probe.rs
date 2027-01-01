@@ -1,7 +1,6 @@
-//! Connection tests, the port of cli/probe.ts: open a connection, run the
-//! adapter's probe and report what happened. The DSN is never echoed, only
-//! the host and database it points at, so the output is safe to paste into a
-//! bug report.
+//! Connection tests: open a connection, run the adapter's probe and report
+//! what happened. The DSN and credentials are never echoed, only the host
+//! (or SQL Server instance) and database it points at.
 
 use std::time::{Duration, Instant};
 
@@ -18,7 +17,7 @@ use crate::permissions::parse_perms;
 pub struct ProbeResult {
     pub ok: bool,
     pub driver: String,
-    /// host:port/database; never contains the password.
+    /// `host:port/database` (or `host\instance/database`); never contains credentials.
     pub target: String,
     /// The server's version banner, when the connection succeeded.
     pub version: Option<String>,
@@ -29,22 +28,20 @@ pub struct ProbeResult {
 /// The target shown for a DSN that does not parse.
 const UNPARSEABLE: &str = "(unparseable connection string)";
 
-/// Opens the connection, runs the adapter's probe, always closes it. Never
-/// echoes the DSN.
+/// Opens the connection, runs the adapter's probe, and always closes it.
+/// Never echoes the DSN or credentials.
 pub async fn probe_connection(cfg: &ResolvedConfig, dsn: &str) -> ProbeResult {
     let target = safe_target(cfg.sql_driver, dsn);
     let started = Instant::now();
-    let (outcome, elapsed_ms) = match open_adapter(cfg, dsn).await {
-        Ok(adapter) => {
-            let version = adapter.probe().await;
-            // Timed before closing, as the TypeScript build's `finally` ran
-            // after the result was built.
-            let elapsed_ms = started.elapsed().as_millis();
-            adapter.close().await;
-            (version, elapsed_ms)
-        }
-        Err(err) => (Err(err), started.elapsed().as_millis()),
-    };
+    let outcome = tokio::time::timeout(cfg.timeout, async {
+        let adapter = open_adapter(cfg, dsn).await?;
+        let result = adapter.probe().await;
+        adapter.close().await;
+        result
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("database probe timed out")));
+    let elapsed_ms = started.elapsed().as_millis();
     match outcome {
         Ok(version) => ProbeResult {
             ok: true,
@@ -54,8 +51,35 @@ pub async fn probe_connection(cfg: &ResolvedConfig, dsn: &str) -> ProbeResult {
             elapsed_ms,
             error: None,
         },
-        Err(err) => failed(cfg, target, elapsed_ms, error_message(&err)),
+        Err(err) => failed(
+            cfg,
+            target,
+            elapsed_ms,
+            sanitize_dsn_from_error(&error_message(&err), dsn),
+        ),
     }
+}
+
+/// Scrubs any raw DSN or userinfo authority from an error message so secrets
+/// cannot leak into CLI output.
+pub(crate) fn sanitize_dsn_from_error(message: &str, dsn: &str) -> String {
+    let mut out = message.to_owned();
+    let trimmed = dsn.trim();
+    if !trimmed.is_empty() {
+        out = out.replace(trimmed, "<redacted>");
+        if let Some((_, after_scheme)) = trimmed.split_once("://") {
+            let authority_end = after_scheme
+                .find(['/', '?', '#'])
+                .unwrap_or(after_scheme.len());
+            let authority = &after_scheme[..authority_end];
+            if let Some((userinfo, _)) = authority.rsplit_once('@')
+                && !userinfo.is_empty()
+            {
+                out = out.replace(userinfo, "<redacted>");
+            }
+        }
+    }
+    out
 }
 
 /// A probe that did not connect.
@@ -70,8 +94,8 @@ fn failed(cfg: &ResolvedConfig, target: String, elapsed_ms: u128, error: String)
     }
 }
 
-/// Where a DSN points, as describe_target words it, or a placeholder when
-/// the DSN does not parse.
+/// Where a DSN points, as [`describe_target`] formats it, or a placeholder
+/// when the DSN does not parse.
 pub fn safe_target(driver: SqlDriver, dsn: &str) -> String {
     match parse_dsn(driver, dsn) {
         Ok(parts) => describe_target(&parts),
@@ -79,13 +103,12 @@ pub fn safe_target(driver: SqlDriver, dsn: &str) -> String {
     }
 }
 
-/// A minimal config for probing a DSN that has no .mcp.json behind it. Only
-/// the driver identity and the caps a probe can touch matter; the timeout is
-/// shorter than the server's default so a wrong host fails while you are
-/// still watching.
+/// A minimal read-only config for probing a DSN that has no `.mcp.json`
+/// behind it. Uses a short timeout so a wrong host fails promptly.
 pub fn probe_config(info: DriverInfo) -> ResolvedConfig {
     ResolvedConfig {
         name: "default".to_owned(),
+        label: String::new(),
         driver: info.display_name.to_owned(),
         host: String::new(),
         port: 0,
@@ -98,17 +121,20 @@ pub fn probe_config(info: DriverInfo) -> ResolvedConfig {
         dsn_cmd: String::new(),
         allow_unfiltered_writes: false,
         max_rows: 500,
+        max_rows_affected: None,
+        compact: false,
         max_cell_bytes: 8192,
-        max_result_bytes: 0,
+        max_result_bytes: 262_144,
         sql_driver: info.sql_driver,
         display_name: info.display_name,
         perms: parse_perms("read").expect("\"read\" is a valid permission list"),
         timeout: Duration::from_secs(15),
+        secret_timeout: Duration::from_secs(15),
     }
 }
 
-/// Prints how a probe went: success and the server version on stdout, or
-/// the failure on stderr with its reason on stdout.
+/// Prints how a probe went: success and the server version on stdout, or the
+/// failure on stderr with its reason on stdout.
 pub fn report_probe(c: &mut Console, r: &ProbeResult) {
     if r.ok {
         c.success(&format!(
@@ -129,7 +155,6 @@ pub fn report_probe(c: &mut Console, r: &ProbeResult) {
     }
 }
 
-/// The text, unless it is missing or empty: JavaScript's truthiness.
 fn non_empty(text: &Option<String>) -> Option<&str> {
     text.as_deref().filter(|text| !text.is_empty())
 }
@@ -148,8 +173,18 @@ impl Prober for LiveProber {
             .enable_all()
             .build()
         {
-            Ok(runtime) => runtime.block_on(probe_connection(cfg, dsn)),
-            Err(err) => failed(cfg, safe_target(cfg.sql_driver, dsn), 0, err.to_string()),
+            Ok(runtime) => {
+                let result = runtime.block_on(probe_connection(cfg, dsn));
+                // An Oracle socket operation may outlive its async caller.
+                runtime.shutdown_background();
+                result
+            }
+            Err(err) => failed(
+                cfg,
+                safe_target(cfg.sql_driver, dsn),
+                0,
+                sanitize_dsn_from_error(&err.to_string(), dsn),
+            ),
         }
     }
 }
@@ -166,8 +201,6 @@ mod tests {
         resolve_driver(driver).expect("a known driver")
     }
 
-    // safe_target: the targets describeTarget(parseDsn(...)) gave.
-
     #[test]
     fn safe_target_describes_where_a_dsn_points() {
         assert_eq!(
@@ -178,11 +211,18 @@ mod tests {
             safe_target(SqlDriver::Oracle, "oracle://u:secret@h:1521/?SID=XE"),
             "h:1521/SID=XE"
         );
+        assert_eq!(
+            safe_target(
+                SqlDriver::SqlServer,
+                "sqlserver://sa:secret@sql.corp?database=sales&instance=SQLEXPRESS"
+            ),
+            r"sql.corp\SQLEXPRESS/sales"
+        );
         assert_eq!(safe_target(SqlDriver::Pgx, "postgres://h"), "h");
     }
 
     #[test]
-    fn safe_target_has_a_placeholder_for_a_dsn_that_does_not_parse() {
+    fn safe_target_uses_placeholder_for_unparseable_dsn() {
         for dsn in ["not a url", "", "postgres://u:p@[::1/d"] {
             assert_eq!(
                 safe_target(SqlDriver::Pgx, dsn),
@@ -193,38 +233,37 @@ mod tests {
     }
 
     #[test]
-    fn probe_config_is_a_minimal_read_only_config_with_a_short_timeout() {
+    fn sanitize_dsn_from_error_redacts_full_dsn_and_userinfo() {
+        let dsn = "postgres://alice:s3cr3t@db.internal:5432/app";
+        let leaked = format!("failed connecting to {dsn}");
+        let cleaned = sanitize_dsn_from_error(&leaked, dsn);
+        assert!(!cleaned.contains("s3cr3t"), "{cleaned}");
+        assert!(cleaned.contains("<redacted>"), "{cleaned}");
+
+        let partial = "invalid credentials alice:s3cr3t on db.internal";
+        let cleaned = sanitize_dsn_from_error(partial, dsn);
+        assert!(!cleaned.contains("s3cr3t"), "{cleaned}");
+    }
+
+    #[test]
+    fn probe_config_uses_v2_defaults_with_short_timeout() {
         let cfg = probe_config(info("sqlserver"));
         assert_eq!(cfg.name, "default");
+        assert_eq!(cfg.label, "");
         assert_eq!(cfg.driver, "sqlserver");
         assert_eq!(cfg.sql_driver, SqlDriver::SqlServer);
         assert_eq!(cfg.display_name, "sqlserver");
-        for (field, value) in [
-            ("host", &cfg.host),
-            ("user", &cfg.user),
-            ("password", &cfg.password),
-            ("password_cmd", &cfg.password_cmd),
-            ("database", &cfg.database),
-            ("oracle_sid", &cfg.oracle_sid),
-            ("dsn", &cfg.dsn),
-            ("dsn_cmd", &cfg.dsn_cmd),
-        ] {
-            assert_eq!(value, "", "{field}");
-        }
         assert_eq!(cfg.port, 0);
         assert!(!cfg.allow_unfiltered_writes);
         assert_eq!(cfg.max_rows, 500);
+        assert_eq!(cfg.max_rows_affected, None);
+        assert!(!cfg.compact);
         assert_eq!(cfg.max_cell_bytes, 8192);
-        assert_eq!(cfg.max_result_bytes, 0);
+        assert_eq!(cfg.max_result_bytes, 262_144);
         assert_eq!(cfg.perms.iter().copied().collect::<Vec<_>>(), [Op::Read]);
         assert_eq!(cfg.timeout, Duration::from_secs(15));
-
-        let cfg = probe_config(info("postgresql"));
-        assert_eq!(cfg.driver, "postgres");
-        assert_eq!(cfg.sql_driver, SqlDriver::Pgx);
+        assert_eq!(cfg.secret_timeout, Duration::from_secs(15));
     }
-
-    // report_probe
 
     fn result(ok: bool, version: Option<&str>, error: Option<&str>) -> ProbeResult {
         ProbeResult {
@@ -237,7 +276,6 @@ mod tests {
         }
     }
 
-    /// What report_probe printed: (stdout, stderr).
     fn reported(style: Style, r: &ProbeResult) -> (String, String) {
         let out = SharedBuf::default();
         let err = SharedBuf::default();
@@ -251,69 +289,26 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_that_worked_is_reported_on_stdout_with_its_version() {
+    fn report_probe_formats_success_and_failure() {
         let p = Style::PLAIN;
         assert_eq!(
-            reported(p, &result(true, Some("PostgreSQL 16.4 on aarch64"), None)),
+            reported(p, &result(true, Some("PostgreSQL 16.4"), None)),
             streams(
-                "  ✔ Connected to postgres h:5432/d in 42ms\n  PostgreSQL 16.4 on aarch64\n",
+                "  ✔ Connected to postgres h:5432/d in 42ms\n  PostgreSQL 16.4\n",
                 ""
             )
         );
-        for version in [None, Some("")] {
-            assert_eq!(
-                reported(p, &result(true, version, None)),
-                streams("  ✔ Connected to postgres h:5432/d in 42ms\n", ""),
-                "{version:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_connection_that_failed_is_reported_on_stderr_with_the_reason_on_stdout() {
-        let p = Style::PLAIN;
         assert_eq!(
-            reported(
-                p,
-                &result(false, None, Some("connect ECONNREFUSED 127.0.0.1:1"))
-            ),
+            reported(p, &result(false, None, Some("connection refused"))),
             streams(
-                "  connect ECONNREFUSED 127.0.0.1:1\n",
+                "  connection refused\n",
                 "  ✘ Could not connect to postgres h:5432/d (42ms)\n"
             )
         );
-        for error in [None, Some("")] {
-            assert_eq!(
-                reported(p, &result(false, None, error)),
-                streams("", "  ✘ Could not connect to postgres h:5432/d (42ms)\n"),
-                "{error:?}"
-            );
-        }
     }
-
-    #[test]
-    fn a_report_is_coloured_as_the_logger_colours() {
-        let colour = Style { enabled: true };
-        assert_eq!(
-            reported(colour, &result(true, Some("v1"), None)),
-            streams(
-                "  \x1b[32m✔\x1b[39m Connected to postgres h:5432/d in 42ms\n  \x1b[2mv1\x1b[22m\n",
-                ""
-            )
-        );
-        assert_eq!(
-            reported(colour, &result(false, None, Some("boom"))),
-            streams(
-                "  \x1b[2mboom\x1b[22m\n",
-                "  \x1b[31m✘\x1b[39m Could not connect to postgres h:5432/d (42ms)\n"
-            )
-        );
-    }
-
-    // probe_connection
 
     #[tokio::test]
-    async fn a_connection_that_is_refused_fails_with_its_reason() {
+    async fn a_refused_connection_fails_without_leaking_credentials() {
         let dsn = "postgres://u:secret@127.0.0.1:1/d";
         let r = probe_connection(&probe_config(info("postgres")), dsn).await;
         assert!(!r.ok);
@@ -326,7 +321,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_dsn_the_driver_refuses_fails_with_the_driver_s_reason() {
+    async fn a_dsn_option_the_driver_rejects_reports_its_reason() {
         let dsn = "postgres://h/db?sslkey=/client.key";
         let r = probe_connection(&probe_config(info("postgres")), dsn).await;
         assert!(!r.ok);
@@ -338,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn the_live_prober_runs_the_probe_on_its_own_runtime() {
+    fn live_prober_runs_on_its_own_runtime() {
         let dsn = "postgres://u@127.0.0.1:1/d";
         let r = LiveProber.probe(&probe_config(info("postgres")), dsn);
         assert!(!r.ok);

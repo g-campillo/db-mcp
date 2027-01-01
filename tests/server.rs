@@ -1,8 +1,7 @@
 //! The MCP server end to end: the `db-mcp` binary launched as an MCP client
 //! launches it, no arguments and a piped stdin, and spoken to in JSON-RPC.
 //! Hermetic: the configured database is on port 1, which refuses
-//! connections, and auditing is off. Every expected reply was first seen
-//! from the TypeScript server under the same environment.
+//! connections, and any audit files are confined to a temporary directory.
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -23,11 +22,15 @@ struct Server {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
-    _home: tempfile::TempDir,
+    home: tempfile::TempDir,
 }
 
 impl Server {
     fn start() -> Self {
+        Self::with_env(&[])
+    }
+
+    fn with_env(overrides: &[(&str, &str)]) -> Self {
         // An empty HOME: no stale global config to warn about.
         let home = tempfile::tempdir().unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_db-mcp"))
@@ -41,8 +44,9 @@ impl Server {
                 ("DB_USER", "u"),
                 ("DB_NAME", "d"),
                 ("DB_PERMISSIONS", "read,create"),
-                ("DB_AUDIT_DISABLED", "true"),
             ])
+            .env("DB_AUDIT_PATH", home.path().join("audit.jsonl"))
+            .envs(overrides.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -62,7 +66,7 @@ impl Server {
             stdin: child.stdin.take(),
             child,
             lines,
-            _home: home,
+            home,
         }
     }
 
@@ -118,6 +122,15 @@ impl Server {
         self.stdin = None;
     }
 
+    fn wait_for_file(&mut self, name: &str) {
+        let deadline = Instant::now() + REPLY_TIMEOUT;
+        while !self.home.path().join(name).exists() {
+            assert!(self.child.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "timed out waiting for {name}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn signal(&self, name: &str) {
         let status = Command::new("kill")
             .arg(format!("-{name}"))
@@ -166,21 +179,43 @@ fn initialize_names_db_mcp_and_offers_tools() {
     let result = &reply["result"];
     assert_eq!(
         result["serverInfo"],
-        json!({"name": "db-mcp", "version": "1.0.0"})
+        json!({"name": "db-mcp", "version": env!("CARGO_PKG_VERSION")})
     );
-    assert_eq!(
-        result["capabilities"],
-        json!({"tools": {"listChanged": true}})
-    );
+    assert_eq!(result["capabilities"], json!({"tools": {}}));
     assert_eq!(result["protocolVersion"], "2025-06-18");
 }
 
 #[test]
-fn tools_list_is_the_typescript_list() {
+fn tools_are_static_and_advertise_their_actual_contract() {
     let mut server = Server::initialized();
     let reply = server.request(2, "tools/list", json!({}));
-    let tools = serde_json::to_string(&reply["result"]["tools"]).unwrap();
-    assert_eq!(tools, include_str!("fixtures/tools_list.json").trim_end());
+    let tools = reply["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    assert!(
+        tools
+            .iter()
+            .all(|tool| tool["outputSchema"]["type"] == "object")
+    );
+    let get = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    for name in [
+        "list_schemas",
+        "list_tables",
+        "describe_table",
+        "search_schema",
+        "find_relationships",
+        "explain",
+    ] {
+        assert_eq!(get(name)["annotations"]["readOnlyHint"], true);
+    }
+    assert_eq!(get("query")["annotations"]["readOnlyHint"], false);
+    assert_eq!(
+        get("query")["inputSchema"]["properties"]["max_rows"]["maximum"],
+        500
+    );
+    assert_eq!(
+        get("search_schema")["inputSchema"]["properties"]["type"]["enum"],
+        json!(["table", "column"])
+    );
 }
 
 #[test]
@@ -203,11 +238,42 @@ fn invalid_arguments_are_an_error_result() {
         json!({
             "content": [{
                 "type": "text",
-                "text": "Input validation error: Invalid arguments for tool query: sql: Invalid input: expected string, received undefined"
+                "text": "sql is required"
             }],
             "isError": true
         })
     );
+}
+
+#[test]
+fn denied_statements_and_bad_guards_do_not_open_the_database() {
+    let mut server = Server::initialized();
+    for (args, reason) in [
+        (
+            json!({"sql":"DELETE FROM widgets WHERE id=3"}),
+            "not permitted",
+        ),
+        (
+            json!({"sql":"INSERT INTO widgets VALUES (1)", "expected_rows":1}),
+            "unknown argument",
+        ),
+        (
+            json!({"sql":"SELECT 1","expected_rows_affected":1}),
+            "requires a write",
+        ),
+        (json!({"sql":"SELECT 1","max_rows":501}), "max_rows"),
+        (json!({"sql":"SELECT 1","format":"invalid"}), "format"),
+    ] {
+        let reply = server.call_tool(2, json!({"name":"query","arguments":args}));
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{reply}"
+        );
+    }
 }
 
 #[test]
@@ -256,8 +322,30 @@ fn sigterm_and_sigint_end_the_server_with_exit_0() {
 #[test]
 fn a_signal_before_initialize_exits_0() {
     let mut server = Server::start();
-    // Let it get as far as waiting for the handshake.
-    thread::sleep(Duration::from_millis(200));
+    // The signal handlers are installed before startup opens the audit file.
+    server.wait_for_file("audit.jsonl");
     server.signal("TERM");
     assert_eq!(server.wait_for_exit().code(), Some(0));
+}
+
+#[test]
+fn cancelling_a_tool_call_releases_the_connection_for_the_next_call() {
+    let mut server = Server::with_env(&[
+        (
+            "DB_DSN_CMD",
+            r#"if test -e "$HOME/running"; then exit 7; fi
+            touch "$HOME/running"; exec sleep 30"#,
+        ),
+        ("DB_SECRET_TIMEOUT", "25s"),
+    ]);
+    server.initialize();
+    server.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"query","arguments":{"sql":"SELECT 1"}}}));
+    server.wait_for_file("running");
+    server
+        .send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}));
+    let reply = server.call_tool(3, json!({"name":"list_schemas"}));
+    let message = reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(message.contains("exit status: 7"), "{message}");
+    assert!(!message.contains("sleep"));
 }

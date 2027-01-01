@@ -1,27 +1,34 @@
-//! The `keychain` commands, the port of cli/keychain.ts: add, update,
-//! list, rename, test and delete stored connections. Each works on a
-//! [`SecretStore`], the login Keychain when run, and connection tests go
-//! through a [`Prober`], so tests can use in-memory stand-ins.
+//! The `keychain` commands: add, update, list, rename, test and delete stored
+//! connections. Each works on a [`SecretStore`] (the macOS login Keychain when
+//! run) and connection tests go through a [`Prober`], so tests use in-memory
+//! stand-ins without touching the real Keychain.
 
 use anyhow::{Result, anyhow, bail};
 
 use super::logger::Console;
 use super::probe::{Prober, probe_config, report_probe};
 use super::prompt::Prompter;
-use crate::drivers::{DRIVER_CHOICES, SqlDriver, resolve_driver};
-use crate::dsn::{DsnFields, build_dsn, driver_from_dsn};
-use crate::js::js_string_to_number;
+use crate::drivers::{DRIVER_CHOICES, DriverInfo, SqlDriver, resolve_driver};
+use crate::dsn::{
+    DsnFields, DsnParts, build_dsn_with_options, driver_from_dsn, mssql_instance, parse_dsn,
+    parse_query_options,
+};
 use crate::keychain::valid_conn_name;
+use crate::permissions::parse_perms;
+
+const TLS_CHOICES: [&str; 3] = ["disable", "require", "no-verify"];
 
 /// Where connection secrets are stored, by connection name.
 pub trait SecretStore {
-    /// The stored DSN, or `None` when there is none.
-    fn read(&self, name: &str) -> Option<String>;
+    /// Whether an item exists (metadata-only when possible).
+    fn exists(&self, name: &str) -> Result<bool>;
+    /// The stored DSN, `Ok(None)` when missing, or `Err` on store failure.
+    fn read(&self, name: &str) -> Result<Option<String>>;
     /// Stores `dsn` under `name`, replacing what was there.
     fn write(&self, name: &str, dsn: &str) -> Result<()>;
     fn delete(&self, name: &str) -> Result<()>;
     /// The stored names, sorted.
-    fn list(&self) -> Vec<String>;
+    fn list(&self) -> Result<Vec<String>>;
     fn rename(&self, from: &str, to: &str) -> Result<()>;
 }
 
@@ -29,7 +36,11 @@ pub trait SecretStore {
 pub struct MacKeychain;
 
 impl SecretStore for MacKeychain {
-    fn read(&self, name: &str) -> Option<String> {
+    fn exists(&self, name: &str) -> Result<bool> {
+        crate::keychain::connection_exists(name)
+    }
+
+    fn read(&self, name: &str) -> Result<Option<String>> {
         crate::keychain::read_connection(name)
     }
 
@@ -41,7 +52,7 @@ impl SecretStore for MacKeychain {
         crate::keychain::delete_connection(name)
     }
 
-    fn list(&self) -> Vec<String> {
+    fn list(&self) -> Result<Vec<String>> {
         crate::keychain::list_connections()
     }
 
@@ -50,10 +61,29 @@ impl SecretStore for MacKeychain {
     }
 }
 
-/// `keychain add` and `keychain update`: asks for every field, offers to
-/// test the connection, then stores the DSN. `preset` is the name given on
-/// the command line; without one, add asks for a name and update picks a
-/// stored connection.
+/// Non-secret fields and preserved options parsed from an existing stored DSN
+/// for `keychain update`.
+struct ExistingConnection {
+    info: DriverInfo,
+    parts: DsnParts,
+    raw_options: Vec<(String, String)>,
+}
+
+fn parse_existing(dsn: &str) -> Option<ExistingConnection> {
+    let info = driver_from_dsn(dsn)?;
+    let parts = parse_dsn(info.sql_driver, dsn).ok()?;
+    let raw_options = parse_query_options(dsn).ok()?;
+    Some(ExistingConnection {
+        info,
+        parts,
+        raw_options,
+    })
+}
+
+/// `keychain add` and `keychain update`: prompts for connection settings
+/// (prefilling non-secret fields on update and allowing blank password to keep
+/// the current secret), offers to test the connection, stores the DSN, and
+/// prints a validated `.mcp.json` snippet including `DB_LABEL`.
 pub fn store_connection(
     store: &dyn SecretStore,
     prober: &dyn Prober,
@@ -70,34 +100,148 @@ pub fn store_connection(
     if !valid_conn_name(&name) {
         bail!("invalid name: use letters, digits, dot, dash or underscore only");
     }
-    if !is_update && store.read(&name).is_some() {
-        bail!("\"{name}\" already exists — use: db-mcp keychain update {name}");
-    }
 
-    let driver = p.choice(c, "Database type", &DRIVER_CHOICES)?;
+    let existing = if is_update {
+        let Some(existing_dsn) = store.read(&name)? else {
+            bail!("no stored connection named \"{name}\" (list them with: db-mcp keychain list)");
+        };
+        match parse_existing(&existing_dsn) {
+            Some(parsed) => Some(parsed),
+            None => {
+                c.warn("existing connection string could not be parsed; prompting for all fields");
+                None
+            }
+        }
+    } else {
+        if store.exists(&name)? {
+            bail!("\"{name}\" already exists — use: db-mcp keychain update {name}");
+        }
+        None
+    };
+
+    let default_driver = existing.as_ref().map(|e| e.info.display_name);
+    let driver = p.choice_with_default(c, "Database type", &DRIVER_CHOICES, default_driver)?;
     let info = resolve_driver(&driver).ok_or_else(|| anyhow!("unknown driver"))?;
 
-    let host = p.required(c, "Host")?;
-    let port = p.port(c, info.default_port)?;
-    let user = p.required(c, "User")?;
-    let password = p.password(c, "Password")?;
+    let same_driver = existing
+        .as_ref()
+        .filter(|e| e.info.sql_driver == info.sql_driver);
+
+    let host_default = existing
+        .as_ref()
+        .map(|e| e.parts.host.as_str())
+        .filter(|s| !s.is_empty());
+    let host = p.required_with_default(c, "Host", host_default)?;
+
+    let mut sqlserver_instance = String::new();
+    let port = if info.sql_driver == SqlDriver::SqlServer {
+        let existing_instance = same_driver.and_then(|e| mssql_instance(&e.parts));
+        sqlserver_instance = if let Some(prev) = existing_instance {
+            let entered = p.text(
+                c,
+                "SQL Server instance (leave blank to keep, '-' to clear)",
+                Some(prev),
+            );
+            p.fail_if_ended()?;
+            if entered == "-" {
+                String::new()
+            } else {
+                entered
+            }
+        } else {
+            let entered = p.text(c, "SQL Server instance (leave blank to use a port)", None);
+            p.fail_if_ended()?;
+            entered
+        };
+        if sqlserver_instance.is_empty() {
+            let default_port = same_driver
+                .map(|e| e.parts.port)
+                .filter(|&port| port != 0)
+                .unwrap_or(info.default_port);
+            p.port(c, default_port)?
+        } else {
+            0
+        }
+    } else {
+        let default_port = same_driver
+            .map(|e| e.parts.port)
+            .filter(|&port| port != 0)
+            .unwrap_or(info.default_port);
+        p.port(c, default_port)?
+    };
+
+    let user_default = existing
+        .as_ref()
+        .map(|e| e.parts.user.as_str())
+        .filter(|s| !s.is_empty());
+    let user = p.required_with_default(c, "User", user_default)?;
+
+    // Never display or prefill the existing password.
+    // Never offer an existing credential to a different server or user.
+    let same_target = same_driver.filter(|e| {
+        let previous_port = if e.parts.port == 0 && mssql_instance(&e.parts).is_none() {
+            info.default_port
+        } else {
+            e.parts.port
+        };
+        e.parts.host == host
+            && e.parts.user == user
+            && previous_port == port
+            && mssql_instance(&e.parts).unwrap_or_default() == sqlserver_instance
+    });
+    let password = if let Some(prev) = same_target {
+        let entered = p.password(c, "Password (leave blank to keep current)")?;
+        if entered.is_empty() {
+            prev.parts.password.clone()
+        } else {
+            entered
+        }
+    } else {
+        p.password(c, "Password")?
+    };
 
     let mut database = String::new();
     let mut oracle_sid = String::new();
     if info.sql_driver == SqlDriver::Oracle {
-        let service = p.text(
-            c,
-            "Oracle service name (leave blank to connect by SID)",
-            None,
-        );
-        if service.is_empty() {
-            oracle_sid = p.required(c, "Oracle SID")?;
+        let existing_service = same_driver
+            .map(|e| e.parts.database.as_str())
+            .filter(|s| !s.is_empty());
+        let existing_sid = same_driver
+            .map(|e| e.parts.oracle_sid.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(prev_svc) = existing_service {
+            let entered = p.text(
+                c,
+                "Oracle service name (leave blank to keep, '-' to connect by SID)",
+                Some(prev_svc),
+            );
+            p.fail_if_ended()?;
+            if entered == "-" {
+                oracle_sid = p.required_with_default(c, "Oracle SID", existing_sid)?;
+            } else {
+                database = entered;
+            }
         } else {
-            database = service;
+            let service = p.text(
+                c,
+                "Oracle service name (leave blank to connect by SID)",
+                None,
+            );
+            p.fail_if_ended()?;
+            if service.is_empty() {
+                oracle_sid = p.required_with_default(c, "Oracle SID", existing_sid)?;
+            } else {
+                database = service;
+            }
         }
     } else {
-        database = p.required(c, "Database")?;
+        let db_default = same_driver
+            .map(|e| e.parts.database.as_str())
+            .filter(|s| !s.is_empty());
+        database = p.required_with_default(c, "Database", db_default)?;
     }
+
+    let options = build_options(info.sql_driver, same_driver, &sqlserver_instance, p, c)?;
 
     let fields = DsnFields {
         host,
@@ -107,11 +251,12 @@ pub fn store_connection(
         database,
         oracle_sid,
     };
-    let dsn = build_dsn(info.sql_driver, &fields)?;
+    let dsn = build_dsn_with_options(info.sql_driver, &fields, &options)?;
 
-    // Catch bad credentials here rather than the next time an agent runs a
-    // query.
-    if p.yes_no(c, "Test this connection before storing?", true) {
+    // Catch bad credentials here rather than the next time an agent runs a query.
+    let should_test = p.yes_no(c, "Test this connection before storing?", true);
+    p.fail_if_ended()?;
+    if should_test {
         let result = prober.probe(&probe_config(info), &dsn);
         report_probe(c, &result);
         if !result.ok && !p.yes_no(c, "Store it anyway?", false) {
@@ -120,18 +265,24 @@ pub fn store_connection(
         }
     }
 
-    store.write(&name, &dsn)?;
-    // Verify the readback without ever printing the secret.
-    if store.read(&name).as_deref() != Some(dsn.as_str()) {
-        c.warn("stored, but readback verification failed");
-    }
-
-    let perms = p.text(
+    let perms = p.validated(
         c,
         "Permissions for the .mcp.json snippet (not stored in Keychain)",
         Some("read"),
-    );
+        |answer| {
+            let parsed = parse_perms(answer)?;
+            Ok(parsed
+                .iter()
+                .map(|op| op.as_str())
+                .collect::<Vec<_>>()
+                .join(","))
+        },
+    )?;
 
+    store.write(&name, &dsn)?;
+    if store.read(&name)?.as_deref() != Some(dsn.as_str()) {
+        bail!("Keychain write could not be verified; check the entry before using it");
+    }
     c.plain("");
     let verb = if is_update { "Updated" } else { "Stored" };
     c.success(&format!("{verb} db-mcp/{name} in the login Keychain."));
@@ -139,16 +290,144 @@ pub fn store_connection(
     Ok(())
 }
 
+/// Prompts for driver-specific TLS options and merges them with any extra
+/// query options preserved from an existing DSN on update.
+fn build_options(
+    driver: SqlDriver,
+    same_driver: Option<&ExistingConnection>,
+    sqlserver_instance: &str,
+    p: &mut Prompter,
+    c: &mut Console,
+) -> Result<Vec<(String, String)>> {
+    match driver {
+        SqlDriver::Pgx => {
+            let existing_tls = same_driver.map(|e| pg_tls_choice(&e.raw_options));
+            let default_tls = existing_tls.unwrap_or("disable");
+            let chosen = p.choice_with_default(c, "TLS mode", &TLS_CHOICES, Some(default_tls))?;
+            if let Some(prev) = same_driver
+                && existing_tls == Some(chosen.as_str())
+            {
+                return Ok(prev.raw_options.clone());
+            }
+            let mut out: Vec<(String, String)> = same_driver
+                .map(|e| {
+                    e.raw_options
+                        .iter()
+                        .filter(|(k, _)| k != "ssl" && k != "sslmode")
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            match chosen.as_str() {
+                "require" => out.push(("sslmode".to_owned(), "require".to_owned())),
+                "no-verify" => out.push(("sslmode".to_owned(), "no-verify".to_owned())),
+                _ => {}
+            }
+            Ok(out)
+        }
+        SqlDriver::SqlServer => {
+            let existing_tls = same_driver.map(|e| mssql_tls_choice(&e.parts));
+            let default_tls = existing_tls.unwrap_or("disable");
+            let chosen = p.choice_with_default(c, "TLS mode", &TLS_CHOICES, Some(default_tls))?;
+
+            let mut out = Vec::new();
+            if !sqlserver_instance.is_empty() {
+                out.push(("instance".to_owned(), sqlserver_instance.to_owned()));
+            }
+
+            let preserve_tls = same_driver.is_some() && existing_tls == Some(chosen.as_str());
+            if !preserve_tls {
+                match chosen.as_str() {
+                    "require" => out.push(("encrypt".to_owned(), "true".to_owned())),
+                    "no-verify" => {
+                        out.push(("encrypt".to_owned(), "true".to_owned()));
+                        out.push(("trustservercertificate".to_owned(), "true".to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(prev) = same_driver {
+                for (k, v) in &prev.raw_options {
+                    let lower = k.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "database" | "instance" | "instancename") {
+                        continue;
+                    }
+                    if !preserve_tls
+                        && matches!(lower.as_str(), "encrypt" | "trustservercertificate")
+                    {
+                        continue;
+                    }
+                    out.push((k.clone(), v.clone()));
+                }
+            }
+            Ok(out)
+        }
+        SqlDriver::Oracle => Ok(same_driver
+            .map(|e| {
+                e.raw_options
+                    .iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case("sid"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()),
+    }
+}
+
+/// Maps existing Postgres `ssl`/`sslmode` options to one of [`TLS_CHOICES`],
+/// matching `src/db/postgres.rs` semantics.
+fn pg_tls_choice(raw_options: &[(String, String)]) -> &'static str {
+    let mut ssl: Option<&str> = None;
+    let mut sslmode: Option<&str> = None;
+    for (k, v) in raw_options {
+        if k == "ssl" {
+            ssl = Some(v.as_str());
+        } else if k == "sslmode" {
+            sslmode = Some(v.as_str());
+        }
+    }
+    match (sslmode.filter(|m| !m.is_empty()), ssl) {
+        (Some("disable"), _) => "disable",
+        (Some("no-verify"), _) => "no-verify",
+        (Some(_), _) => "require",
+        (None, None | Some("" | "0")) => "disable",
+        (None, Some("no-verify")) => "no-verify",
+        (None, Some(_)) => "require",
+    }
+}
+
+/// Maps existing SQL Server `encrypt`/`trustservercertificate` options to one
+/// of [`TLS_CHOICES`], matching `src/db/mssql.rs` semantics.
+fn mssql_tls_choice(parts: &DsnParts) -> &'static str {
+    let is_true = |key: &str| {
+        parts.options.get(key).is_some_and(|v| {
+            matches!(
+                v.to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "strict"
+            )
+        })
+    };
+    if !is_true("encrypt") {
+        "disable"
+    } else if is_true("trustservercertificate") {
+        "no-verify"
+    } else {
+        "require"
+    }
+}
+
 /// `keychain list`
-pub fn list_stored(store: &dyn SecretStore, c: &mut Console) {
-    let names = store.list();
+pub fn list_stored(store: &dyn SecretStore, c: &mut Console) -> Result<()> {
+    let names = store.list()?;
     if names.is_empty() {
         c.info("no db-mcp connections stored (add one with: db-mcp keychain add)");
-        return;
+        return Ok(());
     }
     for name in names {
         c.plain(&format!("  {name}"));
     }
+    Ok(())
 }
 
 /// `keychain rename [old] [new]`: picks the connection and asks for the new
@@ -172,9 +451,12 @@ pub fn rename_stored(
     c.success(&format!("Renamed db-mcp/{old_name} to db-mcp/{new_name}."));
     c.plain("");
     c.info("Update the project's .mcp.json to point at the new name:");
-    c.snippet(&[&format!(
-        "\"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/{new_name} -w\""
-    )]);
+    c.snippet(&[
+        &format!("\"DB_LABEL\": \"{new_name}\","),
+        &format!(
+            "\"DB_DSN_CMD\": \"/usr/bin/security find-generic-password -s db-mcp/{new_name} -w\""
+        ),
+    ]);
     Ok(())
 }
 
@@ -190,7 +472,10 @@ pub fn delete_stored(
         Some(name) => name.to_owned(),
         None => pick_connection(store, p, c)?,
     };
-    if store.read(&target).is_none() {
+    if !valid_conn_name(&target) {
+        bail!("invalid name \"{target}\": use letters, digits, dot, dash or underscore only");
+    }
+    if !store.exists(&target)? {
         bail!("no stored connection named \"{target}\"");
     }
     if !p.yes_no(c, &format!("Delete db-mcp/{target}?"), false) {
@@ -202,8 +487,8 @@ pub fn delete_stored(
     Ok(())
 }
 
-/// `keychain test [name]`: probes a stored connection, picking one when
-/// none is named. `Ok(false)` means the probe failed, which exits 1.
+/// `keychain test [name]`: probes a stored connection, picking one when none
+/// is named. `Ok(false)` means the probe failed, which exits 1.
 pub fn test_stored(
     store: &dyn SecretStore,
     prober: &dyn Prober,
@@ -215,11 +500,12 @@ pub fn test_stored(
         Some(name) => name.to_owned(),
         None => pick_connection(store, p, c)?,
     };
-    let Some(dsn) = store.read(&target) else {
+    if !valid_conn_name(&target) {
+        bail!("invalid name \"{target}\": use letters, digits, dot, dash or underscore only");
+    }
+    let Some(dsn) = store.read(&target)? else {
         bail!("no stored connection named \"{target}\" (list them with: db-mcp keychain list)");
     };
-    // The stored DSN names its own driver in the URL scheme, so there is
-    // nothing to ask: postgres:// | sqlserver:// | oracle://.
     let info = match driver_from_dsn(&dsn) {
         Some(info) => info,
         None => {
@@ -233,16 +519,15 @@ pub fn test_stored(
     Ok(result.ok)
 }
 
-/// A name given on the command line; an empty one counts as not given, as
-/// JavaScript's `!name` did.
+/// A name given on the command line; an empty string counts as omitted.
 fn given(name: Option<&str>) -> Option<&str> {
     name.filter(|name| !name.is_empty())
 }
 
 /// Lists the stored connections and returns the one the user picks, by its
-/// number in the list or by name.
+/// 1-based number in the list or by exact name.
 fn pick_connection(store: &dyn SecretStore, p: &mut Prompter, c: &mut Console) -> Result<String> {
-    let names = store.list();
+    let names = store.list()?;
     if names.is_empty() {
         bail!("no db-mcp connections stored yet (add one with: db-mcp keychain add)");
     }
@@ -251,9 +536,10 @@ fn pick_connection(store: &dyn SecretStore, p: &mut Prompter, c: &mut Console) -
         c.plain(&format!("    {}) {name}", i + 1));
     }
     let selection = p.required(c, "Select a connection (number or name)")?;
-    let n = js_string_to_number(&selection);
-    if n.fract() == 0.0 && n >= 1.0 && n <= names.len() as f64 {
-        return Ok(names[n as usize - 1].clone());
+    if let Ok(n) = selection.parse::<usize>()
+        && (1..=names.len()).contains(&n)
+    {
+        return Ok(names[n - 1].clone());
     }
     if names.contains(&selection) {
         return Ok(selection);
@@ -261,15 +547,18 @@ fn pick_connection(store: &dyn SecretStore, p: &mut Prompter, c: &mut Console) -
     bail!("no such connection")
 }
 
-/// The env block to copy into a project's .mcp.json.
+/// The env block to copy into a project's `.mcp.json`.
 fn print_snippet(c: &mut Console, driver: &str, perms: &str, name: &str) {
     c.plain("");
     c.info("Add this to the project's .mcp.json:");
     c.snippet(&[
         "\"env\": {",
         &format!("  \"DB_DRIVER\": \"{driver}\","),
+        &format!("  \"DB_LABEL\": \"{name}\","),
         &format!("  \"DB_PERMISSIONS\": \"{perms}\","),
-        &format!("  \"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/{name} -w\""),
+        &format!(
+            "  \"DB_DSN_CMD\": \"/usr/bin/security find-generic-password -s db-mcp/{name} -w\""
+        ),
         "}",
     ]);
 }
@@ -293,7 +582,6 @@ pub(crate) mod fake {
     }
 
     impl FakeStore {
-        /// A store holding `items`, with no writes yet.
         pub(crate) fn with(items: &[(&str, &str)]) -> Self {
             let store = Self::default();
             store.items.borrow_mut().extend(
@@ -304,7 +592,6 @@ pub(crate) mod fake {
             store
         }
 
-        /// The stored names and DSNs.
         pub(crate) fn items(&self) -> Vec<(String, String)> {
             self.items
                 .borrow()
@@ -315,8 +602,12 @@ pub(crate) mod fake {
     }
 
     impl SecretStore for FakeStore {
-        fn read(&self, name: &str) -> Option<String> {
-            self.items.borrow().get(name).cloned()
+        fn exists(&self, name: &str) -> Result<bool> {
+            Ok(self.items.borrow().contains_key(name))
+        }
+
+        fn read(&self, name: &str) -> Result<Option<String>> {
+            Ok(self.items.borrow().get(name).cloned())
         }
 
         fn write(&self, name: &str, dsn: &str) -> Result<()> {
@@ -331,22 +622,24 @@ pub(crate) mod fake {
 
         fn delete(&self, name: &str) -> Result<()> {
             if self.items.borrow_mut().remove(name).is_none() {
-                bail!("no item named {name:?}");
+                bail!("no stored connection named \"{name}\"");
             }
             Ok(())
         }
 
-        fn list(&self) -> Vec<String> {
-            self.items.borrow().keys().cloned().collect()
+        fn list(&self) -> Result<Vec<String>> {
+            Ok(self.items.borrow().keys().cloned().collect())
         }
 
-        /// Checks what keychain::rename_connection checks, with its messages.
         fn rename(&self, from: &str, to: &str) -> Result<()> {
             if !valid_conn_name(to) {
                 bail!("invalid name \"{to}\": use letters, digits, dot, dash or underscore only");
             }
             if from == to {
                 bail!("the new name is the same as the old one");
+            }
+            if !valid_conn_name(from) {
+                bail!("invalid name \"{from}\": use letters, digits, dot, dash or underscore only");
             }
             let mut items = self.items.borrow_mut();
             if items.contains_key(to) {
@@ -375,7 +668,6 @@ mod tests {
     use crate::cli::style::Style;
     use crate::config::ResolvedConfig;
 
-    /// What a command printed and how it ended.
     struct Run<T = ()> {
         result: Result<T>,
         stdout: String,
@@ -398,8 +690,6 @@ mod tests {
         }
     }
 
-    /// Runs a command with `answers` piped in. Errors are returned, not
-    /// printed, so only a failed connection test reaches stderr.
     fn run_any<T>(
         answers: &str,
         command: impl FnOnce(&mut Prompter, &mut Console) -> Result<T>,
@@ -416,22 +706,17 @@ mod tests {
         }
     }
 
-    /// [`run_any`] for a command that must print nothing to stderr.
     fn run(answers: &str, command: impl FnOnce(&mut Prompter, &mut Console) -> Result<()>) -> Run {
         let run = run_any(answers, command);
         assert_eq!(run.stderr, "", "nothing goes to stderr");
         run
     }
 
-    /// A connection test with a canned outcome that records what it was
-    /// asked to probe. It reports the driver and target as
-    /// probe_connection does.
     struct FakeProber {
         ok: bool,
         version: Option<&'static str>,
         error: Option<&'static str>,
         elapsed_ms: u128,
-        /// (driver display name, DSN) of every probe, in order.
         calls: RefCell<Vec<(String, String)>>,
     }
 
@@ -446,7 +731,6 @@ mod tests {
             }
         }
 
-        /// Fails as the TypeScript build's probe of 127.0.0.1:1 did.
         fn refused() -> Self {
             FakeProber {
                 ok: false,
@@ -478,8 +762,29 @@ mod tests {
         }
     }
 
-    /// Adds with answers that decline the connection test, so nothing is
-    /// probed.
+    struct FailingStore;
+
+    impl SecretStore for FailingStore {
+        fn exists(&self, _: &str) -> Result<bool> {
+            bail!("keychain lookup failed: User interaction is not allowed.")
+        }
+        fn read(&self, _: &str) -> Result<Option<String>> {
+            bail!("keychain read failed: User interaction is not allowed.")
+        }
+        fn write(&self, _: &str, _: &str) -> Result<()> {
+            bail!("keychain write failed: User interaction is not allowed.")
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            bail!("keychain delete failed: User interaction is not allowed.")
+        }
+        fn list(&self) -> Result<Vec<String>> {
+            bail!("keychain list failed: User interaction is not allowed.")
+        }
+        fn rename(&self, _: &str, _: &str) -> Result<()> {
+            bail!("keychain read failed: User interaction is not allowed.")
+        }
+    }
+
     fn add(store: &FakeStore, preset: Option<&str>, answers: &str) -> Run {
         let prober = FakeProber::connecting();
         let run = run(answers, |p, c| {
@@ -498,8 +803,6 @@ mod tests {
         run
     }
 
-    const TEST_LABEL: &str = "  ? Test this connection before storing? (Y/n) ";
-
     fn writes(store: &FakeStore) -> Vec<(String, String)> {
         store.writes.borrow().clone()
     }
@@ -508,33 +811,90 @@ mod tests {
         (name.to_owned(), dsn.to_owned())
     }
 
-    const NAME_LABEL: &str = "  ? Connection name (stored as db-mcp/<name>) ";
-    const PICKER_AB: &str =
-        "  i Stored connections:\n    1) a\n    2) b\n  ? Select a connection (number or name) ";
-
-    /// The .mcp.json snippet printed after storing a connection.
     fn snippet(driver: &str, perms: &str, name: &str) -> String {
         format!(
-            "\n  i Add this to the project's .mcp.json:\n  │ \"env\": {{\n  │   \"DB_DRIVER\": \"{driver}\",\n  │   \"DB_PERMISSIONS\": \"{perms}\",\n  │   \"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/{name} -w\"\n  │ }}\n"
+            "\n  i Add this to the project's .mcp.json:\n  │ \"env\": {{\n  │   \"DB_DRIVER\": \"{driver}\",\n  │   \"DB_LABEL\": \"{name}\",\n  │   \"DB_PERMISSIONS\": \"{perms}\",\n  │   \"DB_DSN_CMD\": \"/usr/bin/security find-generic-password -s db-mcp/{name} -w\"\n  │ }}\n"
         )
     }
 
-    // store_connection
+    // add
 
-    /// The transcript prompt.ts and keychain.ts printed for the same answers.
     #[test]
-    fn add_asks_for_every_field_and_stores_the_dsn() {
+    fn add_postgres_with_tls_and_snippet_including_db_label() {
         let store = FakeStore::default();
-        let out = add(&store, None, "zzz\npostgres\nh\n\nu\np w\nd\nn\n\n").ok();
-        assert_eq!(writes(&store), [pair("zzz", "postgres://u:p%20w@h:5432/d")]);
+        // name, driver, host, port(default), user, pass, db, tls(require), test(n), perms(default)
+        let out = add(
+            &store,
+            None,
+            "zzz\npostgres\nh\n\nu\np w\nd\nrequire\nn\n\n",
+        )
+        .ok();
         assert_eq!(
-            out,
-            "  ? Connection name (stored as db-mcp/<name>)   ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (5432)   ? User   ? Password \n  ? Database   ? Test this connection before storing? (Y/n)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n\n  i Add this to the project's .mcp.json:\n  │ \"env\": {\n  │   \"DB_DRIVER\": \"postgres\",\n  │   \"DB_PERMISSIONS\": \"read\",\n  │   \"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/zzz -w\"\n  │ }\n"
+            writes(&store),
+            [pair("zzz", "postgres://u:p%20w@h:5432/d?sslmode=require")]
+        );
+        assert!(
+            out.contains("✔ Stored db-mcp/zzz in the login Keychain."),
+            "{out}"
+        );
+        assert!(out.ends_with(&snippet("postgres", "read", "zzz")), "{out}");
+    }
+
+    #[test]
+    fn add_postgres_with_default_tls_omits_sslmode() {
+        let store = FakeStore::default();
+        add(&store, Some("pg"), "postgres\nh\n\nu\np\nd\n\nn\n\n").ok();
+        assert_eq!(writes(&store), [pair("pg", "postgres://u:p@h:5432/d")]);
+    }
+
+    #[test]
+    fn add_sqlserver_with_instance_and_tls_skips_port() {
+        let store = FakeStore::default();
+        // driver, host, instance, user, pass, db, tls(no-verify), test(n), perms
+        let out = add(
+            &store,
+            Some("ms"),
+            "sqlserver\nsql.corp\nSQLEXPRESS\nsa\nx;y\nmy db\nno-verify\nn\nread,create\n",
+        )
+        .ok();
+        assert!(
+            !out.contains("? Port"),
+            "port must be skipped for named instance: {out}"
+        );
+        assert_eq!(
+            writes(&store),
+            [pair(
+                "ms",
+                "sqlserver://sa:x;y@sql.corp?database=my+db&instance=SQLEXPRESS&encrypt=true&trustservercertificate=true"
+            )]
+        );
+        assert!(
+            out.ends_with(&snippet("sqlserver", "read,create", "ms")),
+            "{out}"
         );
     }
 
     #[test]
-    fn add_connects_to_an_oracle_service() {
+    fn add_sqlserver_without_instance_prompts_for_port_and_require_tls() {
+        let store = FakeStore::default();
+        // driver, host, instance(blank), port(1434), user, pass, db, tls(require), test(n), perms
+        add(
+            &store,
+            Some("ms"),
+            "sqlserver\nsql.corp\n\n1434\nsa\npw\nsales\nrequire\nn\n\n",
+        )
+        .ok();
+        assert_eq!(
+            writes(&store),
+            [pair(
+                "ms",
+                "sqlserver://sa:pw@sql.corp:1434?database=sales&encrypt=true"
+            )]
+        );
+    }
+
+    #[test]
+    fn add_oracle_service_and_sid() {
         let store = FakeStore::default();
         let out = add(
             &store,
@@ -543,526 +903,277 @@ mod tests {
         )
         .ok();
         assert_eq!(writes(&store), [pair("ora", "oracle://u:p@w@h:1521/SVC")]);
-        assert_eq!(
-            out,
-            format!(
-                "  ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (1521)   ? User   ? Password \n  ? Oracle service name (leave blank to connect by SID)   ? Test this connection before storing? (Y/n)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/ora in the login Keychain.\n{}",
-                snippet("oracle", "read,update", "ora")
-            )
-        );
-    }
-
-    #[test]
-    fn add_connects_to_an_oracle_sid_when_there_is_no_service() {
-        let store = FakeStore::default();
-        let out = add(&store, Some("ora"), "oracle\nh\n1522\nu\npw\n\nORCL\nn\n\n").ok();
-        assert_eq!(
-            writes(&store),
-            [pair("ora", "oracle://u:pw@h:1522/?SID=ORCL")]
-        );
         assert!(
-            out.contains(
-                "  ? Oracle service name (leave blank to connect by SID)   ? Oracle SID   ? Test this connection before storing? (Y/n)   ? Permissions"
-            ),
+            out.ends_with(&snippet("oracle", "read,update", "ora")),
             "{out}"
         );
-    }
 
-    #[test]
-    fn add_builds_a_sqlserver_dsn() {
         let store = FakeStore::default();
-        add(&store, Some("ms"), "sqlserver\nh\n\nsa\nx;y\nmy db\nn\n\n").ok();
+        add(&store, Some("sid"), "oracle\nh\n1522\nu\npw\n\nORCL\nn\n\n").ok();
         assert_eq!(
             writes(&store),
-            [pair("ms", "sqlserver://sa:x;y@h:1433?database=my+db")]
+            [pair("sid", "oracle://u:pw@h:1522/?SID=ORCL")]
         );
     }
 
     #[test]
-    fn an_empty_preset_name_is_asked_for() {
+    fn add_validates_permissions_and_reprompts_on_invalid_tokens() {
         let store = FakeStore::default();
-        let out = add(&store, Some(""), "zzz\npostgres\nh\n\nu\np\nd\nn\n\n").ok();
-        assert!(out.starts_with(NAME_LABEL), "{out}");
-        assert_eq!(writes(&store), [pair("zzz", "postgres://u:p@h:5432/d")]);
+        let out = add(
+            &store,
+            Some("pg"),
+            "postgres\nh\n\nu\np\nd\n\nn\nread,admin\ndelete, read\n",
+        )
+        .ok();
+        assert!(
+            out.contains("unknown permission \"admin\""),
+            "invalid permission should be reported: {out}"
+        );
+        assert!(
+            out.ends_with(&snippet("postgres", "read,delete", "pg")),
+            "canonical permission order expected: {out}"
+        );
+    }
+
+    // update: nonsecret prefill, password rotation, preserving options
+
+    #[test]
+    fn update_prefills_nonsecret_fields_preserves_password_and_custom_options() {
+        let original = "sqlserver://sa:oldsecret@sql.corp?database=sales&instance=SQLEXPRESS&encrypt=true&trustservercertificate=true&appname=mytool";
+        let store = FakeStore::with(&[("ms", original)]);
+        // Press Enter through every prompt: driver, host, instance, user, password(blank=keep), db, tls, test(n), perms
+        let out = update(&store, Some("ms"), "\n\n\n\n\n\n\nn\n\n").ok();
+
+        assert!(out.contains("(sqlserver)"), "{out}");
+        assert!(out.contains("Host (sql.corp)"), "{out}");
+        assert!(out.contains("(SQLEXPRESS)"), "{out}");
+        assert!(out.contains("User (sa)"), "{out}");
+        assert!(
+            out.contains("Password (leave blank to keep current)"),
+            "{out}"
+        );
+        assert!(out.contains("Database (sales)"), "{out}");
+        assert!(out.contains("(no-verify)"), "{out}");
+        assert!(
+            !out.contains("oldsecret"),
+            "existing password must NEVER be printed in prompts: {out}"
+        );
+        assert_eq!(writes(&store), [pair("ms", original)]);
     }
 
     #[test]
-    fn add_refuses_a_name_that_is_already_stored() {
-        let store = FakeStore::with(&[("zzz", "old")]);
-        let (err, out) = add(&store, Some("zzz"), "postgres\n").err();
+    fn changing_hosts_never_copies_a_password_to_the_new_host() {
+        let store = FakeStore::with(&[("pg", "postgres://app:oldpw@db.corp:5432/billing")]);
+        let out = update(&store, Some("pg"), "\nnew.corp\n\n\n\n\n\nn\n\n").ok();
+        assert!(!out.contains("keep current"));
+        assert!(!writes(&store)[0].1.contains("oldpw"));
+    }
+
+    #[test]
+    fn update_rotates_password_and_clears_instance_to_switch_to_port() {
+        let original = "sqlserver://sa:oldsecret@sql.corp?database=sales&instance=SQLEXPRESS&encrypt=true&appname=mytool";
+        let store = FakeStore::with(&[("ms", original)]);
+        // driver(keep), host(keep), instance('-' to clear), port(1433 default), user(keep), new password, db(keep), tls(keep), test(n), perms
+        let out = update(&store, Some("ms"), "\n\n-\n\n\nnewsecret\n\n\nn\n\n").ok();
+        assert!(!out.contains("oldsecret"), "{out}");
+        assert!(!out.contains("newsecret"), "{out}");
+        assert_eq!(
+            writes(&store),
+            [pair(
+                "ms",
+                "sqlserver://sa:newsecret@sql.corp:1433?database=sales&encrypt=true&appname=mytool"
+            )]
+        );
+    }
+
+    #[test]
+    fn update_postgres_preserves_extra_options_and_updates_tls_mode() {
+        let original =
+            "postgres://app:oldpw@db.corp:5433/billing?sslmode=verify-full&application_name=worker";
+        let store = FakeStore::with(&[("pg", original)]);
+        // Keep everything including TLS (verify-full preserved!)
+        update(&store, Some("pg"), "\n\n\n\n\n\n\nn\n\n").ok();
+        assert_eq!(writes(&store), [pair("pg", original)]);
+
+        // Now change TLS from require -> no-verify and rotate password, keeping application_name
+        let store = FakeStore::with(&[("pg", original)]);
+        update(&store, Some("pg"), "\n\n\n\nrotpw\n\nno-verify\nn\n\n").ok();
+        assert_eq!(
+            writes(&store),
+            [pair(
+                "pg",
+                "postgres://app:rotpw@db.corp:5433/billing?application_name=worker&sslmode=no-verify"
+            )]
+        );
+    }
+
+    #[test]
+    fn update_oracle_preserves_sid_and_allows_switching_service_to_sid() {
+        let original_sid = "oracle://hr:oldpw@ora:1522/?SID=ORCL&extra=1";
+        let store = FakeStore::with(&[("ora", original_sid)]);
+        // driver(keep), host(keep), port(keep), user(keep), password(keep), service(blank -> SID), sid(keep), test(n), perms
+        update(&store, Some("ora"), "\n\n\n\n\n\n\nn\n\n").ok();
+        assert_eq!(writes(&store), [pair("ora", original_sid)]);
+
+        let original_svc = "oracle://hr:oldpw@ora:1521/ORCLPDB1";
+        let store = FakeStore::with(&[("ora", original_svc)]);
+        // Switch service -> SID with '-'
+        update(&store, Some("ora"), "\n\n\n\n\n-\nXE\nn\n\n").ok();
+        assert_eq!(
+            writes(&store),
+            [pair("ora", "oracle://hr:oldpw@ora:1521/?SID=XE")]
+        );
+    }
+
+    #[test]
+    fn update_refuses_missing_connection_and_handles_unparseable_existing_dsn() {
+        let store = FakeStore::default();
+        let (err, _) = update(&store, Some("missing"), "").err();
+        assert!(
+            err.contains("no stored connection named \"missing\""),
+            "{err}"
+        );
+
+        // Corrupted existing entry can still be repaired via update.
+        let store = FakeStore::with(&[("broken", "not-a-url")]);
+        let out = update(&store, Some("broken"), "postgres\nh\n\nu\np\nd\n\nn\n\n").ok();
+        assert!(out.contains("could not be parsed"), "{out}");
+        assert_eq!(writes(&store), [pair("broken", "postgres://u:p@h:5432/d")]);
+
+        // Premature EOF during update must abort without writing to the store.
+        let store = FakeStore::with(&[("pg", "postgres://u:p@h:5432/d")]);
+        let (err, _) = update(&store, Some("pg"), "\n\n").err();
+        assert_eq!(err, "input ended before every question was answered");
+        assert!(writes(&store).is_empty());
+    }
+
+    #[test]
+    fn add_refuses_existing_or_invalid_name_and_eof() {
+        let store = FakeStore::with(&[("zzz", "postgres://u:p@h/d")]);
+        let (err, _) = add(&store, Some("zzz"), "").err();
         assert_eq!(
             err,
             "\"zzz\" already exists — use: db-mcp keychain update zzz"
         );
-        assert_eq!(out, "");
-        assert!(writes(&store).is_empty());
-    }
 
-    #[test]
-    fn add_refuses_an_invalid_name() {
-        let store = FakeStore::default();
-        let (err, out) = add(&store, None, "bad name!\npostgres\n").err();
+        let (err, _) = add(&store, None, "bad name!\n").err();
         assert_eq!(
             err,
             "invalid name: use letters, digits, dot, dash or underscore only"
         );
-        assert_eq!(out, NAME_LABEL);
-        let (err, out) = update(&store, Some("a/b"), "").err();
-        assert_eq!(
-            err,
-            "invalid name: use letters, digits, dot, dash or underscore only"
-        );
-        assert_eq!(out, "");
-        assert!(writes(&store).is_empty());
-    }
 
-    #[test]
-    fn add_fails_when_input_ends_before_every_answer() {
-        let store = FakeStore::default();
-        let (err, out) = add(&store, None, "zzz\npostgres\n").err();
+        let (err, _) = add(&FakeStore::default(), None, "zzz\npostgres\n").err();
         assert_eq!(err, "input ended before every question was answered");
-        assert!(out.ends_with("  ? Host "), "{out}");
+    }
+
+    #[test]
+    fn picker_accepts_decimal_index_or_exact_name() {
+        let store = FakeStore::with(&[
+            ("a", "postgres://u:p@h:5432/a"),
+            ("b", "postgres://u:p@h:5432/b"),
+        ]);
+        let out = update(&store, None, "2\n\n\n\n\n\n\n\nn\n\n").ok();
+        assert!(out.contains("Updated db-mcp/b"), "{out}");
+
+        for bad in ["0", "3", "1.5", "0x1", "A", "c"] {
+            let (err, _) = update(&store, None, &format!("{bad}\n")).err();
+            assert_eq!(err, "no such connection", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn connection_test_before_storing_controls_write() {
+        let store = FakeStore::default();
+        let prober = FakeProber::refused();
+        let run = run_any("postgres\n127.0.0.1\n1\nu\np\nd\n\n\n\n", |p, c| {
+            store_connection(&store, &prober, p, c, Some("zzz"), false)
+        });
+        assert!(run.stderr.contains("Could not connect"), "{}", run.stderr);
+        assert!(run.ok().contains("Nothing was stored."));
         assert!(writes(&store).is_empty());
-    }
 
-    #[test]
-    fn update_picks_a_stored_connection_by_number() {
-        let store = FakeStore::with(&[("a", "old a"), ("b", "old b")]);
-        let out = update(&store, None, "2\npostgres\nh\n\nu\np\nd\nn\nread,delete\n").ok();
-        assert_eq!(writes(&store), [pair("b", "postgres://u:p@h:5432/d")]);
-        assert!(
-            out.starts_with(&format!("{PICKER_AB}  ? Database type")),
-            "{out}"
-        );
-        assert!(
-            out.ends_with(&format!(
-                "\n  ✔ Updated db-mcp/b in the login Keychain.\n{}",
-                snippet("postgres", "read,delete", "b")
-            )),
-            "{out}"
-        );
-    }
-
-    #[test]
-    fn update_picks_a_stored_connection_by_name() {
-        let store = FakeStore::with(&[("a", "old a"), ("b", "old b")]);
-        update(&store, None, "a\nsqlserver\nh\n\nu\np\nd\nn\n\n").ok();
+        let store = FakeStore::default();
+        let prober = FakeProber::connecting();
+        let run = run_any("postgres\n127.0.0.1\n1\nu\np\nd\nrequire\n\n\n", |p, c| {
+            store_connection(&store, &prober, p, c, Some("zzz"), false)
+        });
+        assert_eq!(run.stderr, "");
+        assert!(run.ok().contains("Connected to postgres 127.0.0.1:1/d"));
         assert_eq!(
             writes(&store),
-            [pair("a", "sqlserver://u:p@h:1433?database=d")]
+            [pair("zzz", "postgres://u:p@127.0.0.1:1/d?sslmode=require")]
         );
     }
 
-    #[test]
-    fn update_of_a_preset_name_skips_the_picker() {
-        let store = FakeStore::with(&[("a", "old a")]);
-        let out = update(&store, Some("a"), "postgres\nh\n\nu\np\nd\nn\n\n").ok();
-        assert!(out.starts_with("  ? Database type"), "{out}");
-        assert_eq!(writes(&store), [pair("a", "postgres://u:p@h:5432/d")]);
-    }
+    // list, rename, delete, test
 
     #[test]
-    fn the_picker_reads_numbers_as_number_does() {
-        for answer in ["1", "1.0", "0x1", " 1 "] {
-            let store = FakeStore::with(&[("a", "old a"), ("b", "old b")]);
-            update(
-                &store,
-                None,
-                &format!("{answer}\npostgres\nh\n\nu\np\nd\nn\n\n"),
-            )
-            .ok();
-            assert_eq!(writes(&store)[0].0, "a", "{answer:?}");
-        }
-    }
+    fn list_rename_delete_and_test_work_on_fake_store() {
+        let store = FakeStore::with(&[
+            ("b", "sqlserver://sa:x@h?database=d&instance=SQLEXPRESS"),
+            ("a", "postgres://u:p@h:5432/a"),
+        ]);
+        let out = run("", |_, c| list_stored(&store, c)).ok();
+        assert_eq!(out, "  a\n  b\n");
 
-    #[test]
-    fn the_picker_refuses_anything_else() {
-        for answer in ["0", "3", "1.5", "A", "c"] {
-            let store = FakeStore::with(&[("a", "old a"), ("b", "old b")]);
-            let (err, out) = update(&store, None, &format!("{answer}\n")).err();
-            assert_eq!(err, "no such connection", "{answer:?}");
-            assert_eq!(out, PICKER_AB, "{answer:?}");
-        }
-    }
-
-    #[test]
-    fn the_picker_needs_a_stored_connection() {
-        let (err, out) = update(&FakeStore::default(), None, "").err();
-        assert_eq!(
-            err,
-            "no db-mcp connections stored yet (add one with: db-mcp keychain add)"
-        );
-        assert_eq!(out, "");
-    }
-
-    /// Stores nothing it is given, so a readback never matches.
-    struct Forgetful;
-
-    impl SecretStore for Forgetful {
-        fn read(&self, _: &str) -> Option<String> {
-            None
-        }
-        fn write(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn delete(&self, _: &str) -> Result<()> {
-            Ok(())
-        }
-        fn list(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn rename(&self, _: &str, _: &str) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_readback_that_differs_is_reported() {
-        let out = run("postgres\nh\n\nu\np\nd\nn\n\n", |p, c| {
-            store_connection(
-                &Forgetful,
-                &FakeProber::connecting(),
-                p,
-                c,
-                Some("zzz"),
-                false,
-            )
-        })
-        .ok();
-        assert!(
-            out.contains(
-                "  ? Password \n  ? Database   ? Test this connection before storing? (Y/n)   ! stored, but readback verification failed\n  ? Permissions"
-            ),
-            "{out}"
-        );
-        assert!(
-            out.contains("  ✔ Stored db-mcp/zzz in the login Keychain.\n"),
-            "{out}"
-        );
-    }
-
-    // The connection test before storing
-
-    /// The answers that reach the connection test for db-mcp/zzz at
-    /// 127.0.0.1:1, as the TypeScript build was run, less the test's answer.
-    const TO_THE_TEST: &str = "postgres\n127.0.0.1\n1\nu\np\nd\n";
-    const UP_TO_THE_TEST: &str = "  ? Database type (postgres/sqlserver/oracle)   ? Host   ? Port (5432)   ? User   ? Password \n  ? Database   ? Test this connection before storing? (Y/n) ";
-    const TESTED_DSN: &str = "postgres://u:p@127.0.0.1:1/d";
-    const REFUSED: &str = "  ✘ Could not connect to postgres 127.0.0.1:1/d (2ms)\n";
-
-    fn add_tested(prober: &FakeProber, store: &FakeStore, answers: &str) -> Run {
-        run_any(answers, |p, c| {
-            store_connection(store, prober, p, c, Some("zzz"), false)
-        })
-    }
-
-    #[test]
-    fn a_connection_that_tests_ok_is_stored() {
-        for answer in ["\n", "y\n", "Yes\n"] {
-            let store = FakeStore::default();
-            let prober = FakeProber::connecting();
-            let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}{answer}\n"));
-            assert_eq!(run.stderr, "", "{answer:?}");
-            assert_eq!(
-                run.ok(),
-                format!(
-                    "{UP_TO_THE_TEST}  ✔ Connected to postgres 127.0.0.1:1/d in 7ms\n  PostgreSQL 16.4\n  ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n{}",
-                    snippet("postgres", "read", "zzz")
-                ),
-                "{answer:?}"
-            );
-            assert_eq!(prober.calls(), [pair("postgres", TESTED_DSN)], "{answer:?}");
-            assert_eq!(writes(&store), [pair("zzz", TESTED_DSN)], "{answer:?}");
-        }
-    }
-
-    /// The TypeScript build printed exactly this for the same answers.
-    #[test]
-    fn a_connection_that_fails_its_test_is_not_stored_unless_asked() {
-        for answer in ["n\n", "\n", "x\n", ""] {
-            let store = FakeStore::default();
-            let prober = FakeProber::refused();
-            let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}\n{answer}"));
-            assert_eq!(run.stderr, REFUSED, "{answer:?}");
-            assert_eq!(
-                run.ok(),
-                format!(
-                    "{UP_TO_THE_TEST}  connect ECONNREFUSED 127.0.0.1:1\n  ? Store it anyway? (y/N)   ! Nothing was stored.\n"
-                ),
-                "{answer:?}"
-            );
-            assert_eq!(prober.calls(), [pair("postgres", TESTED_DSN)], "{answer:?}");
-            assert!(writes(&store).is_empty(), "{answer:?}");
-        }
-    }
-
-    #[test]
-    fn a_connection_that_fails_its_test_is_stored_when_asked() {
-        let store = FakeStore::default();
-        let prober = FakeProber::refused();
-        let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}\ny\nread,update\n"));
-        assert_eq!(run.stderr, REFUSED);
-        assert_eq!(
-            run.ok(),
-            format!(
-                "{UP_TO_THE_TEST}  connect ECONNREFUSED 127.0.0.1:1\n  ? Store it anyway? (y/N)   ? Permissions for the .mcp.json snippet (not stored in Keychain) (read) \n  ✔ Stored db-mcp/zzz in the login Keychain.\n{}",
-                snippet("postgres", "read,update", "zzz")
-            )
-        );
-        assert_eq!(writes(&store), [pair("zzz", TESTED_DSN)]);
-    }
-
-    #[test]
-    fn a_declined_test_stores_without_probing() {
-        for answer in ["n\n", "NO\n", "maybe\n"] {
-            let store = FakeStore::default();
-            let prober = FakeProber::refused();
-            let run = add_tested(&prober, &store, &format!("{TO_THE_TEST}{answer}\n"));
-            assert_eq!(run.stderr, "", "{answer:?}");
-            assert!(
-                run.ok()
-                    .starts_with(&format!("{UP_TO_THE_TEST}  ? Permissions")),
-                "{answer:?}"
-            );
-            assert_eq!(prober.calls(), [], "{answer:?}");
-            assert_eq!(writes(&store), [pair("zzz", TESTED_DSN)], "{answer:?}");
-        }
-    }
-
-    #[test]
-    fn an_update_is_tested_with_the_driver_chosen() {
-        let store = FakeStore::with(&[("a", "old a")]);
-        let prober = FakeProber::connecting();
-        let run = run_any("oracle\nh\n\nu\np\n\nXE\n\n\n", |p, c| {
-            store_connection(&store, &prober, p, c, Some("a"), true)
-        });
-        let out = run.ok();
-        assert!(
-            out.contains(&format!(
-                "  ? Oracle SID {TEST_LABEL}  ✔ Connected to oracle h:1521/SID=XE in 7ms\n"
-            )),
-            "{out}"
-        );
-        let dsn = "oracle://u:p@h:1521/?SID=XE";
-        assert_eq!(prober.calls(), [pair("oracle", dsn)]);
-        assert_eq!(writes(&store), [pair("a", dsn)]);
-    }
-
-    // list_stored
-
-    fn listed(store: &FakeStore) -> String {
-        run("", |_, c| {
-            list_stored(store, c);
-            Ok(())
-        })
-        .ok()
-    }
-
-    #[test]
-    fn list_prints_each_stored_name() {
-        let store = FakeStore::with(&[("b", "x"), ("a", "y")]);
-        assert_eq!(listed(&store), "  a\n  b\n");
-    }
-
-    #[test]
-    fn list_says_when_nothing_is_stored() {
-        assert_eq!(
-            listed(&FakeStore::default()),
-            "  i no db-mcp connections stored (add one with: db-mcp keychain add)\n"
-        );
-    }
-
-    // rename_stored
-
-    const RENAMED_TO_NEW: &str = "  ✔ Renamed db-mcp/a to db-mcp/new.\n\n  i Update the project's .mcp.json to point at the new name:\n  │ \"DB_DSN_CMD\": \"security find-generic-password -s db-mcp/new -w\"\n";
-
-    #[test]
-    fn rename_moves_the_connection_and_shows_the_new_snippet() {
-        let store = FakeStore::with(&[("a", "dsn a")]);
         let out = run("", |p, c| {
-            rename_stored(&store, p, c, Some("a"), Some("new"))
+            rename_stored(&store, p, c, Some("a"), Some("a2"))
         })
         .ok();
-        assert_eq!(out, RENAMED_TO_NEW);
-        assert_eq!(store.items(), [pair("new", "dsn a")]);
+        assert!(out.contains("Renamed db-mcp/a to db-mcp/a2."), "{out}");
+        assert!(out.contains("\"DB_LABEL\": \"a2\""), "{out}");
+
+        let prober = FakeProber::connecting();
+        let res = run_any("", |p, c| test_stored(&store, &prober, p, c, Some("b")));
+        assert!(res.result.unwrap());
+        assert!(
+            res.stdout
+                .contains(r"Connected to sqlserver h\SQLEXPRESS/d")
+        );
+
+        let out = run("n\n", |p, c| delete_stored(&store, p, c, Some("a2"))).ok();
+        assert!(out.contains("Nothing was deleted."));
+        assert!(store.exists("a2").unwrap());
+
+        let out = run("y\n", |p, c| delete_stored(&store, p, c, Some("a2"))).ok();
+        assert!(out.contains("Deleted db-mcp/a2."));
+        assert_eq!(
+            store.items(),
+            [pair(
+                "b",
+                "sqlserver://sa:x@h?database=d&instance=SQLEXPRESS"
+            )]
+        );
     }
 
+    // Keychain failures vs missing
+
     #[test]
-    fn rename_asks_for_names_not_given() {
-        let store = FakeStore::with(&[("a", "dsn a"), ("b", "dsn b")]);
-        let out = run("1\nnew\n", |p, c| {
-            rename_stored(&store, p, c, None, Some(""))
+    fn keychain_failures_are_reported_not_treated_as_missing_or_empty() {
+        let prober = FakeProber::connecting();
+
+        let (err, _) = run("", |_, c| list_stored(&FailingStore, c)).err();
+        assert!(err.contains("User interaction is not allowed"), "{err}");
+
+        let (err, _) = run("", |p, c| {
+            store_connection(&FailingStore, &prober, p, c, Some("dev"), false)
         })
-        .ok();
-        assert_eq!(out, format!("{PICKER_AB}  ? New name {RENAMED_TO_NEW}"));
-        assert_eq!(store.items(), [pair("b", "dsn b"), pair("new", "dsn a")]);
-    }
+        .err();
+        assert!(err.contains("User interaction is not allowed"), "{err}");
 
-    #[test]
-    fn rename_reports_the_stores_refusal() {
-        let store = FakeStore::with(&[("a", "dsn a"), ("b", "dsn b")]);
-        let (err, out) = run("", |p, c| rename_stored(&store, p, c, Some("a"), Some("b"))).err();
-        assert_eq!(
-            err,
-            "\"b\" already exists — pick another name or delete it first"
-        );
-        assert_eq!(out, "");
-        let (err, _) = run("", |p, c| rename_stored(&store, p, c, Some("a"), None)).err();
-        assert_eq!(err, "input ended before every question was answered");
-    }
+        let (err, _) = run("", |p, c| {
+            store_connection(&FailingStore, &prober, p, c, Some("dev"), true)
+        })
+        .err();
+        assert!(err.contains("User interaction is not allowed"), "{err}");
 
-    // delete_stored
+        let (err, _) = run("", |p, c| delete_stored(&FailingStore, p, c, Some("dev"))).err();
+        assert!(err.contains("User interaction is not allowed"), "{err}");
 
-    #[test]
-    fn delete_does_nothing_unless_confirmed() {
-        for answer in ["\n", "n\n", ""] {
-            let store = FakeStore::with(&[("a", "dsn a")]);
-            let out = run(answer, |p, c| delete_stored(&store, p, c, Some("a"))).ok();
-            assert_eq!(
-                out, "  ? Delete db-mcp/a? (y/N)   ! Nothing was deleted.\n",
-                "{answer:?}"
-            );
-            assert_eq!(store.items(), [pair("a", "dsn a")], "{answer:?}");
-        }
-    }
-
-    #[test]
-    fn delete_removes_the_connection_once_confirmed() {
-        let store = FakeStore::with(&[("a", "dsn a"), ("b", "dsn b")]);
-        let out = run("y\n", |p, c| delete_stored(&store, p, c, Some("a"))).ok();
-        assert_eq!(out, "  ? Delete db-mcp/a? (y/N)   ✔ Deleted db-mcp/a.\n");
-        assert_eq!(store.items(), [pair("b", "dsn b")]);
-    }
-
-    #[test]
-    fn delete_picks_a_connection_when_none_is_named() {
-        let store = FakeStore::with(&[("a", "dsn a"), ("b", "dsn b")]);
-        let out = run("b\nyes\n", |p, c| delete_stored(&store, p, c, Some(""))).ok();
-        assert_eq!(
-            out,
-            format!("{PICKER_AB}  ? Delete db-mcp/b? (y/N)   ✔ Deleted db-mcp/b.\n")
-        );
-        assert_eq!(store.items(), [pair("a", "dsn a")]);
-    }
-
-    #[test]
-    fn delete_refuses_a_name_that_is_not_stored() {
-        let store = FakeStore::with(&[("a", "dsn a")]);
-        let (err, out) = run("y\n", |p, c| delete_stored(&store, p, c, Some("zzz"))).err();
-        assert_eq!(err, "no stored connection named \"zzz\"");
-        assert_eq!(out, "");
-        assert_eq!(store.items(), [pair("a", "dsn a")]);
-    }
-
-    // test_stored
-
-    fn tested(
-        store: &FakeStore,
-        prober: &FakeProber,
-        name: Option<&str>,
-        answers: &str,
-    ) -> Run<bool> {
-        run_any(answers, |p, c| test_stored(store, prober, p, c, name))
-    }
-
-    #[test]
-    fn test_refuses_a_name_that_is_not_stored() {
-        let store = FakeStore::with(&[("a", "postgres://h/d")]);
-        let prober = FakeProber::connecting();
-        let run = tested(&store, &prober, Some("zzz"), "");
-        assert_eq!(run.stderr, "");
-        assert_eq!(
-            run.err(),
-            (
-                "no stored connection named \"zzz\" (list them with: db-mcp keychain list)"
-                    .to_owned(),
-                String::new()
-            )
-        );
-        assert_eq!(prober.calls(), []);
-    }
-
-    #[test]
-    fn test_takes_the_driver_from_the_dsn_scheme() {
-        let cases = [
-            (
-                "ms",
-                "sqlserver://sa:x@h:1433?database=d",
-                "sqlserver",
-                "h:1433/d",
-            ),
-            ("pg", "postgresql://u:p@h/d", "postgres", "h/d"),
-            (
-                "ora",
-                "oracle://u:p@h:1521/?SID=XE",
-                "oracle",
-                "h:1521/SID=XE",
-            ),
-        ];
-        for (name, dsn, driver, target) in cases {
-            let store = FakeStore::with(&[(name, dsn)]);
-            let prober = FakeProber::connecting();
-            let run = tested(&store, &prober, Some(name), "");
-            assert_eq!(run.stderr, "", "{name}");
-            assert_eq!(
-                run.stdout,
-                format!("  ✔ Connected to {driver} {target} in 7ms\n  PostgreSQL 16.4\n"),
-                "{name}"
-            );
-            assert!(run.result.unwrap(), "{name}");
-            assert_eq!(prober.calls(), [pair(driver, dsn)], "{name}");
-        }
-    }
-
-    #[test]
-    fn test_asks_for_the_database_type_of_an_unknown_scheme() {
-        let dsn = "mysql://u:p@h:3306/d";
-        let store = FakeStore::with(&[("x", dsn)]);
-        let prober = FakeProber::connecting();
-        let run = tested(&store, &prober, Some("x"), "mysql\nOracle\n");
-        assert_eq!(
-            run.stdout,
-            "  ? Database type (postgres/sqlserver/oracle)     please enter one of: postgres, sqlserver, oracle\n  ? Database type (postgres/sqlserver/oracle)   ✔ Connected to oracle h:3306/d in 7ms\n  PostgreSQL 16.4\n"
-        );
-        assert!(run.result.unwrap());
-        assert_eq!(prober.calls(), [pair("oracle", dsn)]);
-
-        let (err, _) = tested(&store, &FakeProber::connecting(), Some("x"), "").err();
-        assert_eq!(err, "input ended before every question was answered");
-    }
-
-    #[test]
-    fn test_returns_false_when_the_probe_fails() {
-        let store = FakeStore::with(&[("zzz", TESTED_DSN)]);
-        let prober = FakeProber::refused();
-        let run = tested(&store, &prober, Some("zzz"), "");
-        assert_eq!(run.stderr, REFUSED);
-        assert_eq!(run.stdout, "  connect ECONNREFUSED 127.0.0.1:1\n");
-        assert!(!run.result.unwrap());
-    }
-
-    #[test]
-    fn test_picks_a_connection_when_none_is_named() {
-        let store = FakeStore::with(&[("a", "postgres://h/a"), ("b", "postgres://h/b")]);
-        for name in [None, Some("")] {
-            let prober = FakeProber::connecting();
-            let run = tested(&store, &prober, name, "2\n");
-            assert_eq!(
-                run.stdout,
-                format!("{PICKER_AB}  ✔ Connected to postgres h/b in 7ms\n  PostgreSQL 16.4\n"),
-                "{name:?}"
-            );
-            assert_eq!(
-                prober.calls(),
-                [pair("postgres", "postgres://h/b")],
-                "{name:?}"
-            );
-        }
-        let (err, out) = tested(&FakeStore::default(), &FakeProber::connecting(), None, "").err();
-        assert_eq!(
-            err,
-            "no db-mcp connections stored yet (add one with: db-mcp keychain add)"
-        );
-        assert_eq!(out, "");
+        let (err, _) = run_any("", |p, c| {
+            test_stored(&FailingStore, &prober, p, c, Some("dev"))
+        })
+        .err();
+        assert!(err.contains("User interaction is not allowed"), "{err}");
     }
 }

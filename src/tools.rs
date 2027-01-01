@@ -1,1205 +1,813 @@
-//! The five MCP tools for the one connection this process serves, the port
-//! of the TypeScript build's src/tools.ts. There is no connection parameter
-//! and no way to reach any other database: the project's .mcp.json defines
-//! exactly this one.
-
+//! Tool contracts, preflight checks and execution for a single database.
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
-use rmcp::model::{JsonObject, Tool};
-use serde::Serialize;
+use anyhow::{Context, Result, bail, ensure};
+use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditRecord, Auditor};
 use crate::config::ResolvedConfig;
 use crate::connection::Connection;
-use crate::db::{DbAdapter, QueryResult, SectionResult};
-use crate::errors::error_message;
-use crate::js::js_trim;
-use crate::json::stringify_pretty;
-use crate::permissions::{Op, authorize, perms_to_string, returns_rows};
+use crate::db::{DbAdapter, ExecutionOptions, QueryResult};
+use crate::json::bounded_result;
+use crate::permissions::{Op, StatementPlan, authorize, perms_to_string};
 
-/// Which tool a [`ToolSpec`] describes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Query,
-    ListTables,
-    DescribeTable,
-    SearchSchema,
     Explain,
+    ListSchemas,
+    ListTables,
+    Describe,
+    Search,
+    Relationships,
 }
 
-/// A tool argument. Every argument is a string.
-struct Param {
-    name: &'static str,
-    description: &'static str,
-    required: bool,
-}
-
-const fn required(name: &'static str, description: &'static str) -> Param {
-    Param {
-        name,
-        description,
-        required: true,
-    }
-}
-
-const fn optional(name: &'static str, description: &'static str) -> Param {
-    Param {
-        name,
-        description,
-        required: false,
-    }
-}
-
-/// A tool as registered: its name, its description before the connection
-/// summary, and its arguments in schema order.
-struct ToolSpec {
-    kind: Kind,
-    name: &'static str,
-    description: &'static str,
-    params: &'static [Param],
-}
-
-/// The tools in the order they were registered, which is the order of
-/// `tools/list`.
-const TOOLS: [ToolSpec; 5] = [
-    ToolSpec {
-        kind: Kind::Query,
-        name: "query",
-        description: "Execute a single SQL statement against the configured database. \
-                      Exactly one statement per call; DDL (CREATE/ALTER/DROP/TRUNCATE), MERGE and stored procedures are denied.",
-        params: &[required("sql", "the single SQL statement to execute")],
-    },
-    ToolSpec {
-        kind: Kind::ListTables,
-        name: "list_tables",
-        description: "List base tables and views, optionally filtered by schema/owner. Requires read permission.",
-        params: &[optional("schema", "optional schema or owner to filter by")],
-    },
-    ToolSpec {
-        kind: Kind::DescribeTable,
-        name: "describe_table",
-        description: "Describe a table: columns, primary/unique constraints, foreign keys (both directions) and indexes. Requires read permission.",
-        params: &[
-            required("table", "the table name to describe"),
-            optional("schema", "optional schema or owner of the table"),
-        ],
-    },
-    ToolSpec {
-        kind: Kind::SearchSchema,
-        name: "search_schema",
-        description: "Find tables and columns by case-insensitive name substring (SQL LIKE wildcards % and _ pass through). Requires read permission.",
-        params: &[
-            required(
-                "pattern",
-                "case-insensitive name substring to find; SQL LIKE wildcards (% and _) also work",
-            ),
-            optional(
-                "type",
-                "restrict the search to 'table' or 'column'; omit to search both",
-            ),
-            optional("schema", "optional schema or owner to filter by"),
-        ],
-    },
-    ToolSpec {
-        kind: Kind::Explain,
-        name: "explain",
-        description: "Show the execution plan for a read-only SQL statement without executing it (EXPLAIN / EXPLAIN PLAN / SHOWPLAN_ALL). Requires read permission.",
-        params: &[required(
-            "sql",
-            "the read-only SQL statement to plan (it is not executed)",
-        )],
-    },
+const TOOLS: [(Kind, &str, &str); 7] = [
+    (
+        Kind::Query,
+        "query",
+        "Execute one SQL statement. Each write commits independently. Use expected_rows_affected to guard writes. Never retry a write with an unknown outcome without checking the database.",
+    ),
+    (
+        Kind::ListSchemas,
+        "list_schemas",
+        "List visible database schemas or owners.",
+    ),
+    (
+        Kind::ListTables,
+        "list_tables",
+        "List tables and views, optionally filtered by schema. Row estimates may be stale.",
+    ),
+    (
+        Kind::Describe,
+        "describe_table",
+        "Describe one table's columns, constraints, foreign keys in both directions and indexes. Specify schema to resolve ambiguity.",
+    ),
+    (
+        Kind::Search,
+        "search_schema",
+        "Find tables or columns by case-insensitive substring. SQL LIKE wildcards % and _ are supported.",
+    ),
+    (
+        Kind::Relationships,
+        "find_relationships",
+        "Find a shortest join path through declared foreign keys in the visible catalog, in either direction. Specify schema names for ambiguous tables.",
+    ),
+    (
+        Kind::Explain,
+        "explain",
+        "Show the execution plan of one read-only statement without running it.",
+    ),
 ];
 
-/// Names the one database this server serves and its permitted operations,
-/// appended to each tool description.
-pub fn conn_description(cfg: &ResolvedConfig) -> String {
-    let target = if cfg.database.is_empty() {
-        &cfg.oracle_sid
-    } else {
-        &cfg.database
+fn input_schema(kind: Kind, max_rows: usize) -> JsonObject {
+    let string = json!({"type":"string", "minLength":1});
+    let (props, required) = match kind {
+        Kind::Query => (
+            json!({
+                "sql":string,
+                "expected_rows_affected":{"type":"integer","minimum":0,"description":"Roll back if the write affects a different number of rows."},
+                "max_rows":{"type":"integer","minimum":1,"maximum":max_rows,"description":"Lower the result row limit for this call. Does not limit rows modified."},
+                "format":{"type":"string","enum":["objects","compact"],"description":"Compact rows are arrays aligned with columns."}
+            }),
+            vec!["sql"],
+        ),
+        Kind::Explain => (json!({"sql":string}), vec!["sql"]),
+        Kind::ListSchemas => (json!({}), vec![]),
+        Kind::ListTables => (json!({"schema":string}), vec![]),
+        Kind::Describe => (json!({"table":string, "schema":string}), vec!["table"]),
+        Kind::Search => (
+            json!({"pattern":string,"schema":string,"type":{"type":"string","enum":["table","column"]}}),
+            vec!["pattern"],
+        ),
+        Kind::Relationships => (
+            json!({
+                "from_table":string,"to_table":string,"from_schema":string,"to_schema":string,
+                "max_depth":{"type":"integer","minimum":1,"maximum":6,"default":3}
+            }),
+            vec!["from_table", "to_table"],
+        ),
     };
-    let target = if target.is_empty() {
-        String::new()
-    } else {
-        format!(" {target}")
-    };
-    format!(
-        "Connection: {}{target} ({}).",
-        cfg.display_name,
-        perms_to_string(&cfg.perms)
-    )
+    JsonObject::from_iter([
+        ("type".into(), json!("object")),
+        ("properties".into(), props),
+        ("required".into(), json!(required)),
+        ("additionalProperties".into(), json!(false)),
+    ])
 }
 
-/// The five tools as `tools/list` reports them, schemas key for key as the
-/// TypeScript SDK generated them from zod.
+fn output_schema(kind: Kind) -> JsonObject {
+    // The byte-limit fallback may contain only truncation and commit metadata.
+    let result_set = json!({
+        "type":"object",
+        "properties":{
+            "columns":{"type":"array","items":{"type":"string"}},
+            "rows":{"type":"array","items":{"type":["object","array"]}},
+            "row_count":{"type":"integer","minimum":0},
+            "rows_affected":{"type":"integer","minimum":0},
+            "committed":{"type":"boolean"},
+            "truncated":{"type":"boolean"},
+            "truncated_reason":{"type":"string"}
+        }
+    });
+    let mut schema = match kind {
+        Kind::Describe | Kind::Search => json!({
+            "type":"object",
+            "properties":{"truncated":{"type":"boolean"},"truncated_reason":{"type":"string"}},
+            "additionalProperties":result_set
+        }),
+        Kind::Relationships => json!({
+            "type":"object",
+            "properties":{
+                "found":{"type":"boolean"},
+                "path":{"type":"array","items":{"type":"object"}},
+                "hop_count":{"type":"integer"},
+                "join_sql":{"type":"string"},
+                "truncated":{"type":"boolean"},
+                "truncated_reason":{"type":"string"}
+            }
+        }),
+        _ => result_set,
+    };
+    std::mem::take(schema.as_object_mut().unwrap())
+}
+
 pub fn tool_definitions(cfg: &ResolvedConfig) -> Vec<Tool> {
-    let summary = conn_description(cfg);
+    let target = [&cfg.label, &cfg.database, &cfg.oracle_sid]
+        .into_iter()
+        .find(|name| !name.is_empty())
+        .map_or(String::new(), |n| format!(" {n}"));
+    let summary = format!(
+        "{}{} ({}). Limit: {} rows, {} bytes (0 = unlimited).",
+        cfg.display_name,
+        target,
+        perms_to_string(&cfg.perms),
+        cfg.max_rows,
+        cfg.max_result_bytes
+    );
     TOOLS
         .iter()
-        .map(|spec| {
-            Tool::new(
-                spec.name,
-                format!("{} {summary}", spec.description),
-                input_schema(spec),
-            )
+        .map(|&(kind, name, desc)| {
+            let read_only = kind != Kind::Query || cfg.perms.iter().all(|op| *op == Op::Read);
+            let mut description = format!("{desc} {summary}");
+            if kind == Kind::Query
+                && let Some(limit) = cfg.max_rows_affected
+            {
+                description.push_str(&format!(" At most {limit} rows may be modified."));
+            }
+            let mut tool = Tool::new(name, description, input_schema(kind, cfg.max_rows))
+                .with_annotations(
+                    ToolAnnotations::default()
+                        .read_only(read_only)
+                        .destructive(!read_only)
+                        .idempotent(read_only)
+                        .open_world(false),
+                );
+            tool.output_schema = Some(Arc::new(output_schema(kind)));
+            tool
         })
         .collect()
 }
 
-fn input_schema(spec: &ToolSpec) -> JsonObject {
-    let mut properties = JsonObject::new();
-    for param in spec.params {
-        // zod's describe() put the description after the type of a required
-        // string and before it once optional() wrapped it.
-        let property = if param.required {
-            json!({"type": "string", "description": param.description})
-        } else {
-            json!({"description": param.description, "type": "string"})
-        };
-        properties.insert(param.name.to_owned(), property);
-    }
-    let required: Vec<&str> = spec
-        .params
+/// Enforce the same small set of input types we advertise. In particular, a
+/// misspelled write guard must never silently become an unguarded mutation.
+fn validate(kind: Kind, args: &JsonObject, max_rows: usize) -> Result<()> {
+    let schema = input_schema(kind, max_rows);
+    for key in schema["required"]
+        .as_array()
+        .unwrap()
         .iter()
-        .filter(|param| param.required)
-        .map(|param| param.name)
-        .collect();
-
-    let mut schema = JsonObject::new();
-    schema.insert("type".to_owned(), json!("object"));
-    schema.insert(
-        "$schema".to_owned(),
-        json!("https://json-schema.org/draft/2020-12/schema"),
-    );
-    schema.insert("properties".to_owned(), Value::Object(properties));
-    if !required.is_empty() {
-        schema.insert("required".to_owned(), json!(required));
+        .filter_map(Value::as_str)
+    {
+        ensure!(args.contains_key(key), "{key} is required");
     }
-    schema
+    for (key, value) in args {
+        let spec = schema["properties"]
+            .get(key)
+            .with_context(|| format!("unknown argument: {key}"))?;
+        if spec["type"] == "integer" {
+            let n = value
+                .as_u64()
+                .with_context(|| format!("{key} must be a nonnegative integer"))?;
+            let min = spec["minimum"].as_u64().unwrap_or(0);
+            let max = spec["maximum"].as_u64().unwrap_or(u64::MAX);
+            ensure!(
+                (min..=max).contains(&n),
+                "{key} must be between {min} and {max}"
+            );
+        } else {
+            let s = value
+                .as_str()
+                .with_context(|| format!("{key} must be a string"))?;
+            ensure!(!s.trim().is_empty(), "{key} is required");
+            ensure!(!s.contains('\0'), "{key} contains a null character");
+            if let Some(choices) = spec["enum"].as_array() {
+                ensure!(
+                    choices.contains(value),
+                    "{key} must be one of {}",
+                    spec["enum"]
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
-/// What the tools share: the connection and the audit log.
 pub struct ToolState {
     conn: Arc<Connection>,
     auditor: Option<Arc<Auditor>>,
 }
 
-/// A tool's answer: Ok with the text of a success, Err with the text of an
-/// error result.
-type Outcome = std::result::Result<String, String>;
-
 impl ToolState {
     pub fn new(conn: Arc<Connection>, auditor: Option<Arc<Auditor>>) -> Self {
-        ToolState { conn, auditor }
+        Self { conn, auditor }
     }
 
     pub fn conn(&self) -> &Arc<Connection> {
         &self.conn
     }
 
-    /// The adapter, or the error result for a connection that won't open.
-    async fn adapter(&self) -> std::result::Result<Arc<dyn DbAdapter>, String> {
-        self.conn.get().await.map_err(|e| {
-            format!(
-                "connection \"{}\" unavailable: {}",
-                self.conn.cfg().name,
-                error_message(&e)
-            )
-        })
-    }
-
-    /// Awaits `run`, logs one audit record for the statement, and answers
-    /// with its result.
-    async fn run_audited(
-        &self,
-        db: &dyn DbAdapter,
-        tool: &str,
-        sql: &str,
-        ops: &[Op],
-        run: impl Future<Output = Result<QueryResult>>,
-    ) -> Outcome {
-        let start = Instant::now();
-        let res = run.await.map_err(|e| error_message(&e));
-        if let Some(auditor) = &self.auditor {
-            let op: Vec<&str> = ops.iter().map(|op| op.as_str()).collect();
-            auditor.log(&AuditRecord {
-                connection: &db.cfg().name,
-                tool,
-                op: &op.join(","),
-                sql,
-                rows: res.as_ref().ok().map(|r| r.row_count as u64),
-                rows_affected: res.as_ref().ok().and_then(|r| r.rows_affected),
-                duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                error: res.as_ref().err().map(String::as_str),
-            });
-        }
-        match res {
-            Ok(result) => json_text(&result),
-            Err(error) => Err(format!("query failed: {error}")),
+    fn log(&self, record: &AuditRecord<'_>) {
+        if let Some(audit) = &self.auditor {
+            audit.log(record);
         }
     }
 }
 
-/// Runs the tool `name` with `args`: `None` for a tool that does not exist,
-/// otherwise the result's text and whether it is an error. Absent arguments
-/// count as an empty object.
+fn preflight(
+    cfg: &ResolvedConfig,
+    kind: Kind,
+    sql: &str,
+    expected: Option<u64>,
+) -> Result<Option<StatementPlan>> {
+    if kind != Kind::Query && !cfg.perms.contains(&Op::Read) {
+        bail!("read is not permitted on connection \"{}\"", cfg.name);
+    }
+    if !matches!(kind, Kind::Query | Kind::Explain) {
+        return Ok(None);
+    }
+    ensure!(!sql.is_empty(), "sql is required");
+    let plan = authorize(sql, cfg.sql_driver, &cfg.perms, cfg.allow_unfiltered_writes)?;
+    ensure!(
+        kind != Kind::Explain || !plan.writes,
+        "explain only supports read statements"
+    );
+    ensure!(
+        expected.is_none() || plan.writes,
+        "expected_rows_affected requires a write"
+    );
+    if let (Some(expected), Some(max)) = (expected, cfg.max_rows_affected) {
+        ensure!(
+            expected <= max,
+            "expected_rows_affected exceeds DB_MAX_ROWS_AFFECTED ({max})"
+        );
+    }
+    if plan.has_secondary_write && (expected.is_some() || cfg.max_rows_affected.is_some()) {
+        bail!("cannot verify rows affected by a data-modifying CTE or secondary write");
+    }
+    Ok(Some(plan))
+}
+
+/// The request token and deadline apply to waits (including the pool), as
+/// well as driver I/O. Cancellation of an already dispatched write cannot
+/// prove rollback. Signal blocking workers before dropping the future.
+async fn bounded<T>(
+    cancel: &CancellationToken,
+    timeout: Duration,
+    stage: &str,
+    writes: bool,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    if timeout.is_zero() {
+        cancel.cancel();
+        bail!("{stage} timed out before execution");
+    }
+    let reason = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => "cancelled",
+        _ = tokio::time::sleep(timeout) => "timed out",
+        result = work => return result,
+    };
+    cancel.cancel();
+    if writes {
+        bail!("{stage} {reason}; write outcome unknown, verify before retrying");
+    }
+    bail!("{stage} {reason}");
+}
+
 pub async fn call(
     state: &ToolState,
     name: &str,
     args: Option<&JsonObject>,
-) -> Option<(String, bool)> {
-    let spec = TOOLS.iter().find(|spec| spec.name == name)?;
-    let no_args = JsonObject::new();
-    let args = args.unwrap_or(&no_args);
-    let outcome = match validate(spec, args) {
-        Some(message) => Err(message),
-        None => {
-            let text = |key: &str| args.get(key).and_then(Value::as_str);
-            let schema = text("schema").unwrap_or_default();
-            match spec.kind {
-                Kind::Query => query(state, text("sql").unwrap_or_default()).await,
-                Kind::ListTables => list_tables(state, schema).await,
-                Kind::DescribeTable => {
-                    describe_table(state, text("table").unwrap_or_default(), schema).await
-                }
-                Kind::SearchSchema => {
-                    let pattern = text("pattern").unwrap_or_default();
-                    search_schema(state, pattern, text("type").unwrap_or_default(), schema).await
-                }
-                Kind::Explain => explain(state, text("sql").unwrap_or_default()).await,
-            }
+    request: CancellationToken,
+) -> Option<Result<Value>> {
+    let &(kind, _, _) = TOOLS.iter().find(|(_, n, _)| *n == name)?;
+    let empty = JsonObject::new();
+    let args = args.unwrap_or(&empty);
+    let cfg = state.conn.cfg();
+    if let Err(e) = validate(kind, args, cfg.max_rows) {
+        return Some(Err(e));
+    }
+    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let sql = if kind == Kind::Explain {
+        text("sql")
+            .trim()
+            .trim_end_matches([';', ' ', '\r', '\t', '\n'])
+    } else {
+        text("sql")
+    };
+    let expected = args.get("expected_rows_affected").and_then(Value::as_u64);
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut record = AuditRecord {
+        request_id: &id,
+        driver: cfg.display_name,
+        connection: &cfg.name,
+        event: "denied",
+        tool: name,
+        op: "read",
+        sql: (!sql.is_empty()).then_some(sql),
+        rows: None,
+        rows_affected: None,
+        truncated: None,
+        duration_ms: 0,
+        error: None,
+    };
+    let plan = match preflight(cfg, kind, sql, expected) {
+        Ok(plan) => plan,
+        Err(err) => {
+            let reason = err.to_string();
+            record.error = Some(&reason);
+            record.op = "denied";
+            state.log(&record);
+            return Some(Err(err));
         }
     };
-    Some(match outcome {
-        Ok(text) => (text, false),
-        Err(text) => (text, true),
-    })
-}
-
-/// The error zod 4 reported through the TypeScript SDK when an argument is
-/// missing or not a string, every issue in schema order. Unknown keys are
-/// ignored.
-fn validate(spec: &ToolSpec, args: &JsonObject) -> Option<String> {
-    let issues: Vec<String> = spec
-        .params
-        .iter()
-        .filter_map(|param| {
-            let received = match args.get(param.name) {
-                Some(Value::String(_)) => return None,
-                None if !param.required => return None,
-                None => "undefined",
-                Some(Value::Null) => "null",
-                Some(Value::Bool(_)) => "boolean",
-                Some(Value::Number(_)) => "number",
-                Some(Value::Array(_)) => "array",
-                Some(Value::Object(_)) => "object",
-            };
-            Some(format!(
-                "{}: Invalid input: expected string, received {received}",
-                param.name
-            ))
-        })
-        .collect();
-    (!issues.is_empty()).then(|| {
-        format!(
-            "Input validation error: Invalid arguments for tool {}: {}",
-            spec.name,
-            issues.join(", ")
-        )
-    })
-}
-
-/// The operations `sql` performs, or the error result when the connection
-/// does not permit them.
-fn authorize_on(db: &dyn DbAdapter, sql: &str) -> std::result::Result<Vec<Op>, String> {
-    let cfg = db.cfg();
-    authorize(sql, cfg.sql_driver, &cfg.perms, cfg.allow_unfiltered_writes)
-        .map_err(|e| error_message(&e))
-}
-
-/// An error result unless the connection permits reads.
-fn read_gate(db: &dyn DbAdapter) -> std::result::Result<(), String> {
-    if db.cfg().perms.contains(&Op::Read) {
-        Ok(())
-    } else {
-        Err(format!(
-            "read is not permitted on connection \"{}\"",
-            db.cfg().name
-        ))
-    }
-}
-
-/// Answers with a catalog call's result, or its error as a query failure.
-/// Catalog calls run fixed SQL and are not audited.
-async fn catalog<T: Serialize>(run: impl Future<Output = Result<T>>) -> Outcome {
-    match run.await {
-        Ok(result) => json_text(&result),
-        Err(e) => Err(format!("query failed: {}", error_message(&e))),
-    }
-}
-
-/// `JSON.stringify(value, null, 2)`.
-fn json_text(value: &impl Serialize) -> Outcome {
-    serde_json::to_value(value)
-        .map(|value| stringify_pretty(&value))
-        .map_err(|e| format!("query failed: {e}"))
-}
-
-async fn query(state: &ToolState, sql: &str) -> Outcome {
-    if js_trim(sql).is_empty() {
-        return Err("sql is required".to_owned());
-    }
-    let db = state.adapter().await?;
-    let ops = authorize_on(&*db, sql)?;
-    let run = if returns_rows(sql, db.cfg().sql_driver) {
-        db.run_read(sql)
-    } else {
-        db.run_write(sql)
+    let cancel = request.child_token();
+    let _on_drop = cancel.clone().drop_guard();
+    let start = Instant::now();
+    let open = bounded(&cancel, cfg.timeout, "connection", false, state.conn.get()).await;
+    let db = match open {
+        Ok(db) => db,
+        Err(e) => {
+            if plan.is_some() {
+                let reason = e.to_string();
+                record.event = "error";
+                record.op = "connect";
+                record.error = Some(&reason);
+                record.duration_ms = start.elapsed().as_millis() as u64;
+                state.log(&record);
+            }
+            return Some(Err(anyhow::anyhow!(
+                "connection \"{}\" unavailable: {e}",
+                cfg.name
+            )));
+        }
     };
-    state.run_audited(&*db, "query", sql, &ops, run).await
-}
-
-async fn list_tables(state: &ToolState, schema: &str) -> Outcome {
-    let db = state.adapter().await?;
-    read_gate(&*db)?;
-    catalog(db.list_tables(schema)).await
-}
-
-async fn describe_table(state: &ToolState, table: &str, schema: &str) -> Outcome {
-    if js_trim(table).is_empty() {
-        return Err("table is required".to_owned());
-    }
-    let db = state.adapter().await?;
-    read_gate(&*db)?;
-    let sections = db.describe_table(table, schema).await;
-    if sections.as_ref().is_ok_and(no_such_table) {
-        return Err(table_not_found(table, schema));
-    }
-    catalog(std::future::ready(sections)).await
-}
-
-/// Whether a describe_table answer found no table: its "columns" section
-/// has no rows. Every adapter answers a table it cannot see with empty
-/// sections, which told the agent nothing.
-fn no_such_table(sections: &SectionResult) -> bool {
-    sections
-        .0
-        .iter()
-        .any(|(name, result)| name == "columns" && result.row_count == 0)
-}
-
-/// The error for a table describe_table cannot find. It names the schema
-/// when one was given and points to search_schema to find the right name.
-fn table_not_found(table: &str, schema: &str) -> String {
-    if js_trim(schema).is_empty() {
-        format!("table \"{table}\" not found; try search_schema")
+    if let Some(plan) = plan {
+        let ops = plan
+            .ops
+            .iter()
+            .copied()
+            .map(Op::as_str)
+            .collect::<Vec<_>>()
+            .join(",");
+        record.op = &ops;
+        if plan.writes {
+            record.event = "started";
+            state.log(&record);
+        }
+        let compact = match text("format") {
+            "compact" => true,
+            "objects" => false,
+            _ => cfg.compact,
+        };
+        let options = ExecutionOptions {
+            compact,
+            expected_rows_affected: expected,
+            max_rows_affected: cfg.max_rows_affected.filter(|_| plan.writes),
+            max_rows: args
+                .get("max_rows")
+                .and_then(Value::as_u64)
+                .map_or(cfg.max_rows, |n| n as usize),
+            cancel: cancel.clone(),
+        };
+        let work = if kind == Kind::Explain {
+            db.explain(sql)
+        } else {
+            db.execute(sql, &plan, &options)
+        };
+        let run = bounded(
+            &cancel,
+            cfg.timeout.saturating_sub(start.elapsed()),
+            "query",
+            plan.writes,
+            work,
+        )
+        .await;
+        let result = match run {
+            Ok(rows) => {
+                record.rows_affected = rows.rows_affected;
+                record.event = if plan.writes { "committed" } else { "success" };
+                let rendered = render_query(rows, compact, cfg.max_result_bytes, plan.writes);
+                if let Ok(ref body) = rendered {
+                    record.rows = body["row_count"].as_u64();
+                    record.truncated = body["truncated"].as_bool();
+                }
+                rendered
+            }
+            Err(err) => {
+                state.conn.invalidate_on_auth_error(&db, &err.to_string());
+                record.event = if plan.writes && err.to_string().contains("outcome unknown") {
+                    "unknown"
+                } else {
+                    "error"
+                };
+                Err(err)
+            }
+        };
+        let error = result.as_ref().err().map(ToString::to_string);
+        record.error = error.as_deref();
+        record.duration_ms = start.elapsed().as_millis() as u64;
+        state.log(&record);
+        Some(result)
     } else {
-        format!("table \"{table}\" not found in schema \"{schema}\"; try search_schema")
+        let work = catalog(&*db, kind, args);
+        let result = bounded(
+            &cancel,
+            cfg.timeout.saturating_sub(start.elapsed()),
+            "catalog query",
+            false,
+            work,
+        )
+        .await;
+        if let Err(ref err) = result {
+            state.conn.invalidate_on_auth_error(&db, &err.to_string());
+        }
+        Some(result.and_then(|value| bounded_result(value, cfg.compact, cfg.max_result_bytes)))
     }
 }
 
-async fn search_schema(state: &ToolState, pattern: &str, kind: &str, schema: &str) -> Outcome {
-    if js_trim(pattern).is_empty() {
-        return Err("pattern is required".to_owned());
+fn render_query(rows: QueryResult, compact: bool, max_bytes: usize, writes: bool) -> Result<Value> {
+    let mut value = serde_json::to_value(rows)?;
+    if writes {
+        value["committed"] = json!(true);
     }
-    if !matches!(kind, "" | "table" | "column") {
-        return Err("type must be \"table\" or \"column\" (or omitted for both)".to_owned());
+    let output = bounded_result(value, compact, max_bytes);
+    if writes {
+        output.context("write committed; could not render result, do not retry")
+    } else {
+        output
     }
-    let db = state.adapter().await?;
-    read_gate(&*db)?;
-    catalog(db.search_schema(pattern, kind, schema)).await
 }
 
-async fn explain(state: &ToolState, sql: &str) -> Outcome {
-    // Oracle rejects a trailing semicolon inside EXPLAIN PLAN FOR; trimming
-    // is harmless on the other engines.
-    let sql_text = js_trim(sql).trim_end_matches([';', ' ', '\t', '\r', '\n']);
-    if sql_text.is_empty() {
-        return Err("sql is required".to_owned());
-    }
-    let db = state.adapter().await?;
-    read_gate(&*db)?;
-    let ops = authorize_on(&*db, sql_text)?;
-    if ops != [Op::Read] {
-        return Err("explain only supports read statements".to_owned());
-    }
-    state
-        .run_audited(&*db, "explain", sql_text, &ops, db.explain(sql_text))
-        .await
+async fn catalog(db: &dyn DbAdapter, kind: Kind, args: &JsonObject) -> Result<Value> {
+    let text = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("");
+    let schema = text("schema");
+    Ok(match kind {
+        Kind::ListSchemas => serde_json::to_value(db.list_schemas().await?)?,
+        Kind::ListTables => serde_json::to_value(db.list_tables(schema).await?)?,
+        Kind::Describe => {
+            let table = text("table");
+            let sections = db.describe_table(table, schema).await?;
+            if sections
+                .0
+                .iter()
+                .any(|(key, r)| key == "columns" && r.row_count == 0 && r.truncated != Some(true))
+            {
+                let owner = if schema.is_empty() {
+                    String::new()
+                } else {
+                    format!(" in schema \"{schema}\"")
+                };
+                bail!("table \"{table}\" not found{owner}; try search_schema");
+            }
+            serde_json::to_value(sections)?
+        }
+        Kind::Search => serde_json::to_value(
+            db.search_schema(text("pattern"), text("type"), schema)
+                .await?,
+        )?,
+        Kind::Relationships => crate::relationships::find(
+            db.relationships().await?,
+            text("from_table"),
+            text("to_table"),
+            text("from_schema"),
+            text("to_schema"),
+            args.get("max_depth").and_then(Value::as_u64).unwrap_or(3) as usize,
+        )?,
+        Kind::Query | Kind::Explain => unreachable!("SQL tools have a statement plan"),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-    use std::path::PathBuf;
-    use std::sync::Mutex;
-
-    use anyhow::{anyhow, bail};
-    use serde_json::{Value, json};
-
     use super::*;
     use crate::config::load_config;
-    use crate::connection::Opener;
-    use crate::db::rows::affected_result;
+    use crate::db::{SectionResult, rows::affected_result};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The config for exactly these variables, so the ambient environment
-    /// can't leak in.
-    fn cfg(vars: &[(&str, &str)]) -> ResolvedConfig {
-        let map: HashMap<String, String> = vars
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        load_config(|k| map.get(k).cloned()).unwrap()
+    fn config(perms: &str) -> ResolvedConfig {
+        load_config(|key| {
+            Some(
+                match key {
+                    "DB_DRIVER" => "postgres",
+                    "DB_DSN" => "postgres://secret@localhost/db",
+                    "DB_PERMISSIONS" => perms,
+                    "DB_LABEL" => "test database",
+                    "DB_MAX_ROWS_AFFECTED" => "4",
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        })
+        .unwrap()
     }
 
-    fn pg_cfg(perms: &str) -> ResolvedConfig {
-        cfg(&[
-            ("DB_DRIVER", "postgres"),
-            ("DB_DSN", "postgres://h/d"),
-            ("DB_PERMISSIONS", perms),
-        ])
-    }
-
-    fn result(column: &str, value: Value) -> QueryResult {
-        QueryResult {
-            columns: Some(vec![column.to_owned()]),
-            rows: vec![json!({ column: value })],
-            row_count: 1,
-            truncated: None,
-            truncated_reason: None,
-            rows_affected: None,
-        }
-    }
-
-    /// An adapter that records each call and answers with canned results,
-    /// or with `error` for every call when it is set.
-    struct FakeAdapter {
+    struct Mock {
         cfg: ResolvedConfig,
-        error: Option<&'static str>,
-        calls: Mutex<Vec<String>>,
-    }
-
-    impl FakeAdapter {
-        fn answer<T>(&self, call: String, ok: T) -> Result<T> {
-            self.calls.lock().unwrap().push(call);
-            match self.error {
-                Some(message) => Err(anyhow!(message)),
-                None => Ok(ok),
-            }
-        }
+        calls: AtomicUsize,
     }
 
     #[async_trait::async_trait]
-    impl DbAdapter for FakeAdapter {
+    impl DbAdapter for Mock {
         fn cfg(&self) -> &ResolvedConfig {
             &self.cfg
         }
-        async fn run_read(&self, sql: &str) -> Result<QueryResult> {
-            self.answer(format!("run_read {sql}"), result("n", json!(1)))
-        }
-        async fn run_write(&self, sql: &str) -> Result<QueryResult> {
-            self.answer(format!("run_write {sql}"), affected_result(Some(3)))
-        }
-        async fn list_tables(&self, schema: &str) -> Result<QueryResult> {
-            self.answer(
-                format!("list_tables {schema:?}"),
-                result("table_name", json!("widgets")),
-            )
-        }
-        async fn describe_table(&self, table: &str, schema: &str) -> Result<SectionResult> {
-            // "missing" stands for a table the database does not have: the
-            // adapters answer it with empty sections.
-            let columns = match table {
-                "missing" => QueryResult {
-                    rows: Vec::new(),
-                    row_count: 0,
-                    ..result("column_name", json!("id"))
-                },
-                _ => result("column_name", json!("id")),
-            };
-            self.answer(
-                format!("describe_table {table:?} {schema:?}"),
-                SectionResult(vec![("columns".to_owned(), columns)]),
-            )
-        }
-        async fn search_schema(
+        async fn execute(
             &self,
-            pattern: &str,
-            kind: &str,
-            schema: &str,
-        ) -> Result<SectionResult> {
-            self.answer(
-                format!("search_schema {pattern:?} {kind:?} {schema:?}"),
-                SectionResult(vec![("tables".to_owned(), affected_result(None))]),
-            )
+            sql: &str,
+            plan: &StatementPlan,
+            opts: &ExecutionOptions,
+        ) -> Result<QueryResult> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(opts.max_rows_affected, plan.writes.then_some(4));
+            if sql.contains("wait_for_cancel") {
+                return std::future::pending().await;
+            }
+            if sql.contains("fail_login") {
+                bail!("password authentication failed for user \"mock\"");
+            }
+            if plan.writes {
+                opts.check_affected(Some(1))?;
+            }
+            let mut result = affected_result(plan.writes.then_some(1));
+            if plan.returns_rows {
+                result.columns = Some(vec!["n".into()]);
+                result.rows = vec![json!({"n":1}), json!({"n":2})];
+                result.rows.truncate(opts.max_rows);
+                result.row_count = result.rows.len();
+                result.truncated = (result.row_count < 2).then_some(true);
+            }
+            Ok(result)
         }
         async fn explain(&self, sql: &str) -> Result<QueryResult> {
-            self.answer(
-                format!("explain {sql}"),
-                result("QUERY PLAN", json!("Result")),
-            )
+            assert_eq!(sql, "SELECT 1");
+            Ok(affected_result(None))
+        }
+        async fn list_schemas(&self) -> Result<QueryResult> {
+            Ok(affected_result(None))
+        }
+        async fn list_tables(&self, _: &str) -> Result<QueryResult> {
+            std::future::pending().await
+        }
+        async fn describe_table(&self, table: &str, schema: &str) -> Result<SectionResult> {
+            assert_eq!((table, schema), ("missing", "sales"));
+            Ok(SectionResult(vec![(
+                "columns".into(),
+                affected_result(None),
+            )]))
+        }
+        async fn search_schema(&self, p: &str, k: &str, s: &str) -> Result<SectionResult> {
+            assert_eq!((p, k, s), ("sku", "column", "sales"));
+            Ok(SectionResult::default())
+        }
+        async fn relationships(&self) -> Result<QueryResult> {
+            Ok(affected_result(None))
         }
         async fn probe(&self) -> Result<String> {
-            bail!("unused")
+            unreachable!()
         }
         async fn close(&self) {}
     }
 
-    /// Tool state over a FakeAdapter, auditing to a file in a temporary
-    /// directory.
-    struct Harness {
-        state: ToolState,
-        adapter: Arc<FakeAdapter>,
-        audit_path: PathBuf,
-        _dir: tempfile::TempDir,
+    fn setup(cfg: ResolvedConfig, audit: Option<Auditor>) -> (ToolState, Arc<Mock>) {
+        let mock = Arc::new(Mock {
+            cfg: cfg.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let db = mock.clone();
+        let conn = Connection::with_opener(
+            cfg,
+            Arc::new(move |_, _| {
+                let db: Arc<dyn DbAdapter> = db.clone();
+                Box::pin(async move { Ok(db) })
+            }),
+        );
+        (ToolState::new(Arc::new(conn), audit.map(Arc::new)), mock)
+    }
+    async fn run(s: &ToolState, name: &str, args: Value) -> Result<Value> {
+        call(s, name, args.as_object(), CancellationToken::new())
+            .await
+            .unwrap()
     }
 
-    impl Harness {
-        fn new(perms: &str) -> Self {
-            Self::build(pg_cfg(perms), None)
-        }
-
-        fn failing(perms: &str, error: &'static str) -> Self {
-            Self::build(pg_cfg(perms), Some(error))
-        }
-
-        fn build(cfg: ResolvedConfig, error: Option<&'static str>) -> Self {
-            let adapter = Arc::new(FakeAdapter {
-                cfg: cfg.clone(),
-                error,
-                calls: Mutex::default(),
-            });
-            let opened = adapter.clone();
-            let opener: Opener = Arc::new(move |_, _| {
-                let adapter: Arc<dyn DbAdapter> = opened.clone();
-                Box::pin(async move { Ok(adapter) })
-            });
-            let dir = tempfile::tempdir().unwrap();
-            let audit_path = dir.path().join("audit.jsonl");
-            let audit_text = audit_path.to_str().unwrap().to_owned();
-            let auditor = Auditor::open(|k| (k == "DB_AUDIT_PATH").then(|| audit_text.clone()))
-                .unwrap()
-                .unwrap();
-            Harness {
-                state: ToolState::new(
-                    Arc::new(Connection::with_opener(cfg, opener)),
-                    Some(Arc::new(auditor)),
-                ),
-                adapter,
-                audit_path,
-                _dir: dir,
-            }
-        }
-
-        async fn call(&self, name: &str, args: Value) -> (String, bool) {
-            call(&self.state, name, args.as_object())
-                .await
-                .unwrap_or_else(|| panic!("no tool {name}"))
-        }
-
-        fn calls(&self) -> Vec<String> {
-            self.adapter.calls.lock().unwrap().clone()
-        }
-
-        fn audit(&self) -> Vec<Value> {
-            std::fs::read_to_string(&self.audit_path)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect()
+    #[test]
+    fn hints_reflect_permissions_and_keep_credentials_private() {
+        for (perms, readonly) in [("read", true), ("create", false), ("read,delete", false)] {
+            let list = serde_json::to_value(tool_definitions(&config(perms))).unwrap();
+            assert!(!list.to_string().contains("secret"));
+            assert!(
+                list[0]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("test database")
+            );
+            assert_eq!(list[0]["annotations"]["readOnlyHint"], readonly);
+            assert_eq!(list[0]["annotations"]["destructiveHint"], !readonly);
         }
     }
-
-    /// Tool state whose connection never opens.
-    fn unavailable() -> ToolState {
-        let opener: Opener =
-            Arc::new(|_, _| Box::pin(async { Err(anyhow!("connect ECONNREFUSED 127.0.0.1:1")) }));
-        ToolState::new(
-            Arc::new(Connection::with_opener(
-                pg_cfg("read,create,update,delete"),
-                opener,
-            )),
-            None,
-        )
-    }
-
-    fn error(text: &str) -> (String, bool) {
-        (text.to_owned(), true)
-    }
-
-    // Every message below is what the TypeScript server answered.
 
     #[tokio::test]
-    async fn arguments_are_validated_as_zod_did() {
-        let h = Harness::new("read");
-        let prefix = "Input validation error: Invalid arguments for tool";
-        let cases = [
+    async fn validate_every_tool_before_resolving_credentials() {
+        let cfg = config("create");
+        let conn = Connection::with_opener(cfg, Arc::new(|_, _| panic!("opened")));
+        let s = ToolState::new(Arc::new(conn), None);
+        for (name, args) in [
+            ("list_tables", json!({})),
+            ("list_schemas", json!({})),
+            ("explain", json!({"sql":"SELECT 1"})),
+            ("search_schema", json!({"pattern":"sku"})),
+            ("describe_table", json!({"table":"x"})),
             (
-                "query",
-                json!({}),
-                "query: sql: Invalid input: expected string, received undefined",
+                "find_relationships",
+                json!({"from_table":"x","to_table":"y"}),
             ),
+            ("query", json!({"sql":"SELECT 1"})),
             (
                 "query",
-                json!({"sql": 1}),
-                "query: sql: Invalid input: expected string, received number",
-            ),
-            (
-                "query",
-                json!({"sql": true}),
-                "query: sql: Invalid input: expected string, received boolean",
-            ),
-            (
-                "query",
-                json!({"sql": []}),
-                "query: sql: Invalid input: expected string, received array",
+                json!({"sql":"INSERT INTO t VALUES (2)","expected_rows_affected":5}),
             ),
             (
                 "query",
-                json!({"sql": {}}),
-                "query: sql: Invalid input: expected string, received object",
+                json!({"sql":"INSERT INTO t VALUES (2)","expected_rows_affected":null}),
             ),
             (
                 "query",
-                json!({"sql": null}),
-                "query: sql: Invalid input: expected string, received null",
+                json!({"sql":"INSERT INTO t VALUES (2)","expected_rows_affected":1.5}),
             ),
+        ] {
+            assert!(run(&s, name, args).await.is_err(), "{name}");
+        }
+        let (s, m) = setup(config("read,update"), None);
+        for (name, args) in [
             (
                 "query",
-                json!({"sql": 1.5, "extra": 1}),
-                "query: sql: Invalid input: expected string, received number",
-            ),
-            (
-                "list_tables",
-                json!({"schema": null}),
-                "list_tables: schema: Invalid input: expected string, received null",
-            ),
-            (
-                "describe_table",
-                json!({"table": 1, "schema": 2}),
-                "describe_table: table: Invalid input: expected string, received number, schema: Invalid input: expected string, received number",
-            ),
-            (
-                "search_schema",
-                json!({"pattern": "x", "type": 1, "schema": false}),
-                "search_schema: type: Invalid input: expected string, received number, schema: Invalid input: expected string, received boolean",
-            ),
-            (
-                "search_schema",
-                json!({"type": 1}),
-                "search_schema: pattern: Invalid input: expected string, received undefined, type: Invalid input: expected string, received number",
-            ),
-            (
-                "search_schema",
-                json!({"schema": false, "type": 1, "pattern": 2}),
-                "search_schema: pattern: Invalid input: expected string, received number, type: Invalid input: expected string, received number, schema: Invalid input: expected string, received boolean",
+                json!({"sql":"WITH x AS (UPDATE t SET n=1 WHERE id=1 RETURNING n) SELECT n FROM x"}),
             ),
             (
                 "explain",
-                json!({}),
-                "explain: sql: Invalid input: expected string, received undefined",
+                json!({"sql":"UPDATE t SET n=1 WHERE id=1 RETURNING n"}),
             ),
-        ];
-        for (tool, args, issues) in cases {
-            assert_eq!(
-                h.call(tool, args.clone()).await,
-                error(&format!("{prefix} {issues}")),
-                "{tool} {args}"
-            );
-        }
-        assert!(h.calls().is_empty());
-        assert!(h.audit().is_empty());
-    }
-
-    #[tokio::test]
-    async fn absent_arguments_are_an_empty_object() {
-        let h = Harness::new("read");
-        assert_eq!(
-            call(&h.state, "query", None).await,
-            Some(error(
-                "Input validation error: Invalid arguments for tool query: sql: Invalid input: expected string, received undefined"
-            ))
-        );
-        let (_, is_error) = call(&h.state, "list_tables", None).await.unwrap();
-        assert!(!is_error);
-        assert_eq!(h.calls(), ["list_tables \"\""]);
-    }
-
-    #[tokio::test]
-    async fn blank_required_text_is_refused_before_connecting() {
-        let state = unavailable();
-        let cases = [
-            ("query", json!({"sql": "   "}), "sql is required"),
-            ("explain", json!({"sql": " ;; "}), "sql is required"),
-            ("explain", json!({"sql": "\t;\n"}), "sql is required"),
+            ("search_schema", json!({"pattern":"t","type":"typo"})),
             (
-                "describe_table",
-                json!({"table": "   "}),
-                "table is required",
+                "find_relationships",
+                json!({"from_table":"x","to_table":"y","max_depth":7}),
             ),
-            (
-                "search_schema",
-                json!({"pattern": "  "}),
-                "pattern is required",
-            ),
-            (
-                "search_schema",
-                json!({"pattern": "x", "type": "foo"}),
-                "type must be \"table\" or \"column\" (or omitted for both)",
-            ),
-            (
-                "search_schema",
-                json!({"pattern": "x", "type": "Table"}),
-                "type must be \"table\" or \"column\" (or omitted for both)",
-            ),
-        ];
-        for (tool, args, message) in cases {
-            assert_eq!(
-                call(&state, tool, args.as_object()).await,
-                Some(error(message)),
-                "{tool} {args}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn an_unavailable_connection_is_reported_by_every_tool() {
-        let state = unavailable();
-        let message = "connection \"default\" unavailable: connect ECONNREFUSED 127.0.0.1:1";
-        let cases = [
-            ("query", json!({"sql": "SELECT 1"})),
-            ("list_tables", json!({})),
-            ("describe_table", json!({"table": "widgets"})),
-            ("search_schema", json!({"pattern": "w", "type": "table"})),
-            ("explain", json!({"sql": "SELECT 1"})),
-        ];
-        for (tool, args) in cases {
-            assert_eq!(
-                call(&state, tool, args.as_object()).await,
-                Some(error(message)),
-                "{tool}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn query_refuses_what_the_permissions_deny() {
-        let h = Harness::new("read");
-        let cases = [
-            (
-                "DELETE FROM widgets WHERE id = 1",
-                "operation \"delete\" is not permitted (allowed: read)",
-            ),
-            (
-                "SELECT 1; DROP TABLE widgets",
-                "only one statement per call is allowed",
-            ),
-        ];
-        for (sql, message) in cases {
-            assert_eq!(
-                h.call("query", json!({"sql": sql})).await,
-                error(message),
-                "{sql}"
-            );
-        }
-        let h = Harness::new("create,update");
-        assert_eq!(
-            h.call("query", json!({"sql": "UPDATE widgets SET name = 'x'"}))
-                .await,
-            error(
-                "UPDATE/DELETE without a WHERE clause is not permitted on this connection (set allow_unfiltered_writes to override)"
-            )
-        );
-        assert!(h.calls().is_empty());
-        assert!(h.audit().is_empty());
-    }
-
-    #[tokio::test]
-    async fn catalog_tools_and_explain_need_read_permission() {
-        let h = Harness::new("create");
-        let denied = error("read is not permitted on connection \"default\"");
-        let cases = [
-            ("list_tables", json!({})),
-            ("describe_table", json!({"table": "widgets"})),
-            ("search_schema", json!({"pattern": "w"})),
-            ("explain", json!({"sql": "SELECT 1"})),
-        ];
-        for (tool, args) in cases {
-            assert_eq!(h.call(tool, args).await, denied, "{tool}");
-        }
-        // query has no read gate of its own: authorize refuses the SELECT.
-        assert_eq!(
-            h.call("query", json!({"sql": "SELECT 1"})).await,
-            error("operation \"read\" is not permitted (allowed: create)")
-        );
-        assert!(h.calls().is_empty());
-    }
-
-    #[tokio::test]
-    async fn query_reads_rows_or_writes_by_what_the_statement_returns() {
-        let h = Harness::new("read,create");
-        assert_eq!(
-            h.call("query", json!({"sql": "SELECT n FROM t"})).await,
-            (
-                "{\n  \"columns\": [\n    \"n\"\n  ],\n  \"rows\": [\n    {\n      \"n\": 1\n    }\n  ],\n  \"row_count\": 1\n}"
-                    .to_owned(),
-                false
-            )
-        );
-        assert_eq!(
-            h.call("query", json!({"sql": "INSERT INTO t VALUES (1)"}))
-                .await,
-            (
-                "{\n  \"rows\": [],\n  \"row_count\": 0,\n  \"rows_affected\": 3\n}".to_owned(),
-                false
-            )
-        );
-        let (_, is_error) = h
-            .call(
-                "query",
-                json!({"sql": "INSERT INTO t VALUES (1) RETURNING n"}),
-            )
-            .await;
-        assert!(!is_error);
-        assert_eq!(
-            h.calls(),
-            [
-                "run_read SELECT n FROM t",
-                "run_write INSERT INTO t VALUES (1)",
-                "run_read INSERT INTO t VALUES (1) RETURNING n",
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn query_passes_the_statement_untrimmed() {
-        let h = Harness::new("read");
-        h.call("query", json!({"sql": "  SELECT 1;  "})).await;
-        assert_eq!(h.calls(), ["run_read   SELECT 1;  "]);
-        assert_eq!(h.audit()[0]["sql"], "  SELECT 1;  ");
-    }
-
-    #[tokio::test]
-    async fn catalog_tools_pass_their_arguments_through() {
-        let h = Harness::new("read");
-        assert_eq!(
-            h.call("list_tables", json!({"schema": "public"})).await,
-            (
-                "{\n  \"columns\": [\n    \"table_name\"\n  ],\n  \"rows\": [\n    {\n      \"table_name\": \"widgets\"\n    }\n  ],\n  \"row_count\": 1\n}"
-                    .to_owned(),
-                false
-            )
-        );
-        let (text, is_error) = h
-            .call("describe_table", json!({"table": " widgets "}))
-            .await;
-        assert!(!is_error);
-        assert!(
-            text.starts_with("{\n  \"columns\": {\n    \"columns\": [\n"),
-            "{text}"
-        );
-        assert_eq!(
-            h.call(
-                "search_schema",
-                json!({"pattern": "w", "type": "column", "schema": "s"})
-            )
-            .await,
-            (
-                "{\n  \"tables\": {\n    \"rows\": [],\n    \"row_count\": 0\n  }\n}".to_owned(),
-                false
-            )
-        );
-        h.call("search_schema", json!({"pattern": " w%"})).await;
-        h.call("describe_table", json!({"table": "t", "schema": "s"}))
-            .await;
-        assert_eq!(
-            h.calls(),
-            [
-                "list_tables \"public\"",
-                "describe_table \" widgets \" \"\"",
-                "search_schema \"w\" \"column\" \"s\"",
-                "search_schema \" w%\" \"\" \"\"",
-                "describe_table \"t\" \"s\"",
-            ]
-        );
-        // Catalog calls run fixed SQL and are not audited.
-        assert!(h.audit().is_empty());
-    }
-
-    #[tokio::test]
-    async fn describe_table_reports_a_table_it_cannot_find() {
-        let h = Harness::new("read");
-        assert_eq!(
-            h.call("describe_table", json!({"table": "missing"})).await,
-            error("table \"missing\" not found; try search_schema")
-        );
-        assert_eq!(
-            h.call(
-                "describe_table",
-                json!({"table": "missing", "schema": "sales"})
-            )
-            .await,
-            error("table \"missing\" not found in schema \"sales\"; try search_schema")
-        );
-        // A blank schema counts as none.
-        assert_eq!(
-            h.call(
-                "describe_table",
-                json!({"table": "missing", "schema": "  "})
-            )
-            .await,
-            error("table \"missing\" not found; try search_schema")
-        );
-        // A table that exists still gets its sections.
-        let (text, is_error) = h.call("describe_table", json!({"table": "widgets"})).await;
-        assert!(!is_error);
-        assert!(
-            text.starts_with("{\n  \"columns\": {\n    \"columns\": [\n"),
-            "{text}"
-        );
-        assert_eq!(
-            h.calls(),
-            [
-                "describe_table \"missing\" \"\"",
-                "describe_table \"missing\" \"sales\"",
-                "describe_table \"missing\" \"  \"",
-                "describe_table \"widgets\" \"\"",
-            ]
-        );
-        // Catalog calls are not audited.
-        assert!(h.audit().is_empty());
-    }
-
-    #[tokio::test]
-    async fn explain_plans_the_statement_without_its_trailing_semicolons() {
-        let h = Harness::new("read");
-        assert_eq!(
-            h.call("explain", json!({"sql": "  SELECT 1; ;\n"})).await,
-            (
-                "{\n  \"columns\": [\n    \"QUERY PLAN\"\n  ],\n  \"rows\": [\n    {\n      \"QUERY PLAN\": \"Result\"\n    }\n  ],\n  \"row_count\": 1\n}"
-                    .to_owned(),
-                false
-            )
-        );
-        assert_eq!(h.calls(), ["explain SELECT 1"]);
-        let audit = h.audit();
-        assert_eq!(audit[0]["tool"], "explain");
-        assert_eq!(audit[0]["sql"], "SELECT 1");
-        assert_eq!(audit[0]["op"], "read");
-    }
-
-    #[tokio::test]
-    async fn explain_only_supports_read_statements() {
-        let h = Harness::new("read,create,delete");
-        for sql in [
-            "INSERT INTO t VALUES (1)",
-            "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d",
         ] {
-            assert_eq!(
-                h.call("explain", json!({"sql": sql})).await,
-                error("explain only supports read statements"),
-                "{sql}"
-            );
+            assert!(run(&s, name, args).await.is_err(), "{name}");
         }
-        assert_eq!(
-            h.call("explain", json!({"sql": "DELETE FROM t"})).await,
-            error(
-                "UPDATE/DELETE without a WHERE clause is not permitted on this connection (set allow_unfiltered_writes to override)"
+        assert_eq!(m.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn read_and_catalog_arguments_reach_the_right_method() {
+        let (s, _) = setup(config("read"), None);
+        for sql in ["SELECT(1)", "TABLE widgets", "VALUES (1)"] {
+            let rows = run(
+                &s,
+                "query",
+                json!({"sql":sql,"format":"compact","max_rows":1}),
             )
-        );
-        assert!(h.calls().is_empty());
-        assert!(h.audit().is_empty());
-    }
-
-    #[tokio::test]
-    async fn adapter_errors_are_reported_as_query_failures() {
-        let h = Harness::failing("read,create", "relation \"nope\" does not exist");
-        let failed = error("query failed: relation \"nope\" does not exist");
-        let cases = [
-            ("query", json!({"sql": "SELECT * FROM nope"})),
-            ("query", json!({"sql": "INSERT INTO nope VALUES (1)"})),
-            ("list_tables", json!({})),
-            ("describe_table", json!({"table": "nope"})),
-            ("search_schema", json!({"pattern": "nope"})),
-            ("explain", json!({"sql": "SELECT * FROM nope"})),
-        ];
-        for (tool, args) in cases {
-            assert_eq!(h.call(tool, args).await, failed, "{tool}");
+            .await
+            .unwrap();
+            assert_eq!(rows["rows"], json!([[1]]));
+            assert_eq!(rows["truncated"], true);
+            assert!(rows.get("committed").is_none());
         }
-        assert_eq!(h.calls().len(), 6);
+        run(&s, "explain", json!({"sql":" SELECT 1; "}))
+            .await
+            .unwrap();
+        run(
+            &s,
+            "search_schema",
+            json!({"pattern":"sku","type":"column","schema":"sales"}),
+        )
+        .await
+        .unwrap();
+        let err = run(
+            &s,
+            "describe_table",
+            json!({"table":"missing","schema":"sales"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not found"));
+        let path = run(
+            &s,
+            "find_relationships",
+            json!({"from_table":"x","to_table":"y"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path["found"], false);
+        assert_eq!(path["max_depth"], 3);
     }
 
     #[tokio::test]
-    async fn each_statement_run_is_audited_once() {
-        let h = Harness::new("read,create");
-        h.call("query", json!({"sql": "SELECT n FROM t"})).await;
-        h.call("query", json!({"sql": "INSERT INTO t VALUES (1)"}))
-            .await;
-        let audit = h.audit();
-        assert_eq!(audit.len(), 2);
+    async fn write_events_correlate_without_exposing_sql_or_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events");
+        let audit =
+            Auditor::open(|k| (k == "DB_AUDIT_PATH").then(|| path.display().to_string())).unwrap();
+        let (s, m) = setup(config("read,update"), audit);
+        let sql = "UPDATE widgets SET name='private' WHERE id=3 RETURNING id";
+        let body = run(
+            &s,
+            "query",
+            json!({"sql":sql,"expected_rows_affected":1,"max_rows":1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body["committed"], true);
+        assert_eq!(body["rows_affected"], 1);
+        assert_eq!(body["rows"], json!([{"n":1}]));
+        assert!(
+            run(&s, "query", json!({"sql":sql,"expected_rows_affected":0}))
+                .await
+                .is_err()
+        );
+        assert!(
+            run(&s, "query", json!({"sql":"DELETE FROM t WHERE id=1"}))
+                .await
+                .is_err()
+        );
+        let log = std::fs::read_to_string(path).unwrap();
+        let records: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            records
+                .iter()
+                .map(|r| r["event"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["started", "committed", "started", "error", "denied"]
+        );
+        assert_eq!(records[1]["truncated"], true);
+        assert_eq!(records[1]["connection"], "test database");
+        assert_eq!(records[1]["request_id"], records[0]["request_id"]);
+        assert_ne!(records[1]["request_id"], records[2]["request_id"]);
+        assert_eq!(records[3]["request_id"], records[2]["request_id"]);
+        assert!(
+            records
+                .iter()
+                .all(|r| r.get("sql").is_none() && r.get("error").is_none())
+        );
+        assert_eq!(m.calls.load(Ordering::SeqCst), 2);
+    }
 
-        let keys = |line: &Value| {
-            line.as_object()
+    #[tokio::test]
+    async fn cancellation_and_deadlines_cover_open_catalog_and_mutations() {
+        let mut cfg = config("read,create");
+        cfg.timeout = Duration::from_millis(50);
+        let conn = Connection::with_opener(
+            cfg.clone(),
+            Arc::new(|_, _| Box::pin(std::future::pending())),
+        );
+        let s = ToolState::new(Arc::new(conn), None);
+        let err = run(&s, "list_schemas", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("connection timed out"));
+        let (s, m) = setup(cfg, None);
+        let err = run(&s, "list_tables", json!({})).await.unwrap_err();
+        assert!(err.to_string().contains("catalog query timed out"));
+        let args = json!({"sql":"INSERT INTO wait_for_cancel VALUES (1)"});
+        let err = run(&s, "query", args.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("write outcome unknown"));
+        let token = CancellationToken::new();
+        let (result, ()) = tokio::join!(biased;
+            call(&s,"query",args.as_object(),token.clone()),
+            async {token.cancel()}
+        );
+        assert!(
+            result
                 .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            keys(&audit[0]),
-            [
-                "connection",
-                "tool",
-                "op",
-                "sql",
-                "rows",
-                "duration_ms",
-                "ts"
-            ]
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
         );
-        assert_eq!(audit[0]["connection"], "default");
-        assert_eq!(audit[0]["tool"], "query");
-        assert_eq!(audit[0]["op"], "read");
-        assert_eq!(audit[0]["sql"], "SELECT n FROM t");
-        assert_eq!(audit[0]["rows"], 1);
-        assert!(audit[0]["duration_ms"].is_u64());
-
-        assert_eq!(
-            keys(&audit[1]),
-            [
-                "connection",
-                "tool",
-                "op",
-                "sql",
-                "rows",
-                "rows_affected",
-                "duration_ms",
-                "ts"
-            ]
-        );
-        assert_eq!(audit[1]["op"], "create");
-        assert_eq!(audit[1]["rows"], 0);
-        assert_eq!(audit[1]["rows_affected"], 3);
-    }
-
-    #[tokio::test]
-    async fn a_failed_statement_is_audited_with_its_error() {
-        let h = Harness::failing("read", "boom");
-        h.call("query", json!({"sql": "SELECT 1"})).await;
-        let audit = h.audit();
-        let keys: Vec<_> = audit[0].as_object().unwrap().keys().cloned().collect();
-        assert_eq!(
-            keys,
-            [
-                "connection",
-                "tool",
-                "op",
-                "sql",
-                "duration_ms",
-                "error",
-                "ts"
-            ]
-        );
-        assert_eq!(audit[0]["error"], "boom");
-    }
-
-    /// Ops are listed in the order the classifier found them, as the
-    /// TypeScript did.
-    #[tokio::test]
-    async fn a_data_modifying_cte_is_audited_with_every_op() {
-        let h = Harness::new("read,delete");
-        let read_first =
-            "WITH x AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM x)";
-        let delete_first = "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING *) SELECT * FROM d";
-        for sql in [read_first, delete_first] {
-            assert!(!h.call("query", json!({"sql": sql})).await.1, "{sql}");
-        }
-        assert_eq!(
-            h.calls(),
-            [
-                format!("run_read {read_first}"),
-                format!("run_read {delete_first}")
-            ]
-        );
-        let audit = h.audit();
-        assert_eq!(audit[0]["op"], "read,delete");
-        assert_eq!(audit[1]["op"], "delete,read");
-    }
-
-    #[tokio::test]
-    async fn without_an_auditor_statements_still_run() {
-        let adapter = Arc::new(FakeAdapter {
-            cfg: pg_cfg("read"),
-            error: None,
-            calls: Mutex::default(),
-        });
-        let opened = adapter.clone();
-        let opener: Opener = Arc::new(move |_, _| {
-            let adapter: Arc<dyn DbAdapter> = opened.clone();
-            Box::pin(async move { Ok(adapter) })
-        });
-        let state = ToolState::new(
-            Arc::new(Connection::with_opener(pg_cfg("read"), opener)),
-            None,
-        );
-        let args = json!({"sql": "SELECT 1"});
-        let (_, is_error) = call(&state, "query", args.as_object()).await.unwrap();
-        assert!(!is_error);
-    }
-
-    #[tokio::test]
-    async fn an_unknown_tool_is_none() {
-        let h = Harness::new("read");
-        assert_eq!(call(&h.state, "nope", None).await, None);
-        assert_eq!(
-            call(&h.state, "Query", Some(&JsonObject::new())).await,
-            None
-        );
-    }
-
-    #[test]
-    fn tool_definitions_match_the_typescript_tools_list() {
-        let cfg = cfg(&[
-            ("DB_DRIVER", "postgres"),
-            ("DB_HOST", "127.0.0.1"),
-            ("DB_PORT", "1"),
-            ("DB_USER", "u"),
-            ("DB_NAME", "d"),
-            ("DB_PERMISSIONS", "read,create"),
-        ]);
-        let tools = serde_json::to_string(&tool_definitions(&cfg)).unwrap();
-        assert_eq!(
-            tools,
-            include_str!("../tests/fixtures/tools_list.json").trim_end()
-        );
-    }
-
-    #[test]
-    fn conn_description_names_the_target_and_permissions() {
-        assert_eq!(
-            conn_description(&pg_cfg("read,create")),
-            "Connection: postgres (read, create)."
-        );
-        let named = cfg(&[
-            ("DB_DRIVER", "sqlserver"),
-            ("DB_DSN", "sqlserver://h?database=x"),
-            ("DB_NAME", "sales"),
-            ("DB_PERMISSIONS", "delete,read"),
-        ]);
-        assert_eq!(
-            conn_description(&named),
-            "Connection: sqlserver sales (read, delete)."
-        );
-        let sid = cfg(&[
-            ("DB_DRIVER", "oracle"),
-            ("DB_HOST", "h"),
-            ("DB_USER", "u"),
-            ("DB_ORACLE_SID", "ORCL"),
-        ]);
-        assert_eq!(conn_description(&sid), "Connection: oracle ORCL (read).");
+        assert_eq!(m.calls.load(Ordering::SeqCst), 2);
     }
 }

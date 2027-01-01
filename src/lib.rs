@@ -14,11 +14,11 @@ pub mod drivers;
 pub mod dsn;
 pub mod duration;
 pub mod errors;
-pub mod js;
 pub mod json;
 pub mod keychain;
 pub mod paths;
 pub mod permissions;
+mod relationships;
 pub mod server;
 pub mod tools;
 

@@ -1,0 +1,48 @@
+name: Licensed databases
+
+on:
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# The repository owner must review each license (see scripts/live.sh) before
+# enabling its repository variable. These test-only VMs have no DB secrets.
+jobs:
+  oracle:
+    if: vars.DB_MCP_ACCEPT_ORACLE_LICENSE == 'yes'
+    runs-on: local-linux
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - run: scripts/live.sh oracle
+        env:
+          DB_MCP_ACCEPT_ORACLE_LICENSE: ${{ vars.DB_MCP_ACCEPT_ORACLE_LICENSE }}
+
+  sqlserver:
+    if: vars.DB_MCP_ACCEPT_MSSQL_EULA == 'yes'
+    runs-on: local-linux
+    timeout-minutes: 40
+    steps:
+      # Microsoft's 2019 image is AMD64-only. Do not emulate it on ARM64
+      # or substitute a different product for the version-specific tests.
+      - if: runner.arch != 'X64'
+        run: echo 'Skipped SQL Server 2019 — requires native Linux AMD64.' >> "$GITHUB_STEP_SUMMARY"
+      - if: runner.arch == 'X64'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - if: runner.arch == 'X64'
+        uses: ./.github/actions/rust
+      - if: runner.arch == 'X64'
+        run: scripts/live.sh sqlserver
+        env:
+          DB_MCP_ACCEPT_MSSQL_EULA: ${{ vars.DB_MCP_ACCEPT_MSSQL_EULA }}

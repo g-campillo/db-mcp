@@ -1,0 +1,63 @@
+name: CI
+
+# Public repository: only users with push access may submit work to local-ci.
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      audit:
+        description: Check Cargo.lock against the RustSec advisory database
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [local-macos, local-linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          components: rustfmt, clippy
+      - run: scripts/check.sh
+      - name: PostgreSQL 16 live adapter and MCP smoke tests
+        if: runner.os == 'Linux'
+        run: scripts/live.sh postgres
+
+  msrv:
+    runs-on: local-linux
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          toolchain: 1.89.0
+      - run: cargo check --locked --bin db-mcp
+      - run: cargo check --locked --all-targets --all-features
+
+  audit:
+    if: github.event_name == 'workflow_dispatch' && inputs.audit
+    runs-on: local-linux
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - run: cargo install --locked cargo-audit --version 0.23.0
+      - run: cargo audit

@@ -1,13 +1,8 @@
-//! Turns an error into a message worth showing, the port of the TypeScript
-//! build's src/errors.ts.
+//! Display the outer error, preserving intentional redactions.
 
 /// The message worth showing for an error, never empty: the error's own
 /// message; if that is empty, the distinct non-empty messages of its causes
 /// joined with "; "; if there are none, "Error".
-///
-/// Node's AggregateError (pg's refused connection) had an empty message with
-/// the reasons in sub-errors; Rust drivers report causes as a source chain,
-/// so the chain plays that role.
 pub fn error_message(err: &anyhow::Error) -> String {
     let own = err.to_string();
     if !own.is_empty() {

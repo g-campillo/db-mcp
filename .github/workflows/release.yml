@@ -1,0 +1,36 @@
+name: Release build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [local-macos, local-linux]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+      - name: Package the native server with executable permissions
+        run: |
+          cargo build --locked --release --bin db-mcp
+          target/release/db-mcp --version
+          tar -czf db-mcp.tar.gz LICENSE README.md CHANGELOG.md -C target/release db-mcp
+          shasum -a 256 db-mcp.tar.gz > db-mcp.tar.gz.sha256
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: db-mcp-${{ runner.os }}-${{ runner.arch }}
+          path: db-mcp.tar.gz*
+          if-no-files-found: error
+          retention-days: 7

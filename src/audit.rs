@@ -1,6 +1,5 @@
-//! The audit log: one JSON line per agent-authored statement (the `query` and
-//! `explain` tools). Introspection tools run fixed catalog SQL and are not
-//! audited; neither are authorization denials, since nothing was executed.
+//! JSONL audit events. Writes have a start record before execution so an
+//! interrupted request can be identified even if it never reports an outcome.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::{self, Write as _};
@@ -13,19 +12,21 @@ use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 use crate::config::parse_go_bool;
-use crate::js::js_trim;
 use crate::paths::app_config_dir;
 
-/// One audited statement.
-///
-/// Fields are written in declaration order, the order the TypeScript build
-/// wrote them in, and a `None` field is left out of the line entirely.
-#[derive(Debug, Clone, Serialize)]
+/// A request ID correlates terminal events with write starts across processes.
+#[derive(Clone, Serialize)]
 pub struct AuditRecord<'a> {
+    pub request_id: &'a str,
+    pub driver: &'a str,
+    pub event: &'static str,
     pub connection: &'a str,
     pub tool: &'a str,
     pub op: &'a str,
-    pub sql: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sql: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rows: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,9 +53,23 @@ struct Line<'a> {
 #[derive(Debug)]
 pub struct Auditor {
     path: PathBuf,
+    include_sql: bool,
+    include_denials: bool,
 }
 
 impl Auditor {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn include_sql(&self) -> bool {
+        self.include_sql
+    }
+
+    pub fn include_denials(&self) -> bool {
+        self.include_denials
+    }
+
     /// Opens (or creates) the audit log, by default
     /// `<user config dir>/db-mcp/audit.jsonl`; DB_AUDIT_PATH overrides it.
     /// Returns `None` when DB_AUDIT_DISABLED is true. Failing to create the
@@ -62,17 +77,26 @@ impl Auditor {
     /// silently does nothing is worse than a crash at startup.
     ///
     /// `env` returns a variable's value, or `None` when it is unset. The
-    /// default location still comes from this process's HOME, as it did in the
-    /// TypeScript build.
+    /// default location comes from this process's environment.
     pub fn open(env: impl Fn(&str) -> Option<String>) -> Result<Option<Auditor>> {
         // Only a valid true disables auditing; a typo such as "yes" leaves it on.
         let disabled = env("DB_AUDIT_DISABLED").unwrap_or_default();
-        if parse_go_bool(js_trim(&disabled)) == Some(true) {
+        if parse_go_bool(disabled.trim().trim_start_matches('\u{feff}')) == Some(true) {
             return Ok(None);
         }
+        let include_sql = match env("DB_AUDIT_SQL").unwrap_or_default().trim() {
+            "" | "metadata" => false,
+            "full" => true,
+            _ => anyhow::bail!("invalid DB_AUDIT_SQL (use metadata or full)"),
+        };
+        let include_denials = match env("DB_AUDIT_DENIED").unwrap_or_default().trim() {
+            "" => true,
+            s => parse_go_bool(s)
+                .ok_or_else(|| anyhow!("invalid DB_AUDIT_DENIED (use true or false)"))?,
+        };
 
         let configured = env("DB_AUDIT_PATH").unwrap_or_default();
-        let configured = js_trim(&configured);
+        let configured = configured.trim().trim_matches('\u{feff}').trim();
         let path = if configured.is_empty() {
             app_config_dir()?.join("audit.jsonl")
         } else {
@@ -85,7 +109,11 @@ impl Auditor {
         }
         // Create the file now so a permission problem surfaces at startup, not mid-query.
         append(&path, b"")?;
-        Ok(Some(Auditor { path }))
+        Ok(Some(Auditor {
+            path,
+            include_sql,
+            include_denials,
+        }))
     }
 
     /// `open` over this process's environment. A variable that is not valid
@@ -105,12 +133,20 @@ impl Auditor {
     }
 
     fn write(&self, record: &AuditRecord, now: SystemTime) -> Result<()> {
-        append(&self.path, &line(record, now)?)
+        if record.event == "denied" && !self.include_denials {
+            return Ok(());
+        }
+        let mut record = record.clone();
+        if !self.include_sql {
+            record.sql = None;
+            // Driver messages can echo literal values from the submitted SQL.
+            record.error = None;
+        }
+        append(&self.path, &line(&record, now)?)
     }
 }
 
-/// The line for `record` at `now`, newline included. `ts` has the format of
-/// JavaScript's Date.toISOString: UTC, milliseconds, and a trailing Z.
+/// A newline-terminated event with a UTC timestamp.
 fn line(record: &AuditRecord, now: SystemTime) -> Result<Vec<u8>> {
     let ts = humantime::format_rfc3339_millis(now).to_string();
     let mut bytes = serde_json::to_vec(&Line { record, ts })?;
@@ -119,7 +155,7 @@ fn line(record: &AuditRecord, now: SystemTime) -> Result<Vec<u8>> {
 }
 
 /// Appends `bytes` with a single write, creating the file with mode 0600 if
-/// it is missing. Errors name the step and path in the order Node used.
+/// it is missing.
 fn append(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     options.append(true).create(true);
@@ -160,7 +196,7 @@ mod tests {
 
     fn open_at(path: &Path) -> Auditor {
         let path = path.to_str().unwrap();
-        Auditor::open(env_of(&[("DB_AUDIT_PATH", path)]))
+        Auditor::open(env_of(&[("DB_AUDIT_PATH", path), ("DB_AUDIT_SQL", "full")]))
             .unwrap()
             .expect("auditing is enabled")
     }
@@ -171,10 +207,14 @@ mod tests {
 
     fn record(sql: &str) -> AuditRecord<'_> {
         AuditRecord {
+            request_id: "test-1",
+            driver: "postgres",
+            event: "success",
             connection: "default",
             tool: "query",
             op: "read",
-            sql,
+            sql: Some(sql),
+            truncated: None,
             rows: Some(1),
             rows_affected: None,
             duration_ms: 5,
@@ -188,40 +228,37 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// Both lines were written by the TypeScript Auditor at the same instants.
     #[test]
-    fn lines_match_the_typescript_byte_for_byte() {
+    fn escapes_control_characters_and_preserves_values() {
         let mut sql: String = (0u8..128).map(char::from).collect();
         sql.push_str("\u{e9}\u{20ac}\u{1f600}\u{2028}\u{2029}\u{feff}");
-        let first = AuditRecord {
-            connection: "default",
-            tool: "query",
-            op: "read",
-            sql: &sql,
-            rows: Some(3),
-            rows_affected: None,
-            duration_ms: 12,
-            error: None,
-        };
-        let second = AuditRecord {
-            connection: "default",
-            tool: "explain",
-            op: "update,delete",
-            sql: "x",
-            rows: None,
-            rows_affected: Some(7),
-            duration_ms: 0,
-            error: Some("boom \"q\" \\ \u{e9}"),
-        };
+        let text = String::from_utf8(line(&record(&sql), UNIX_EPOCH).unwrap()).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(event["sql"], sql);
+        assert_eq!(event["driver"], "postgres");
+    }
 
-        assert_eq!(
-            String::from_utf8(line(&first, at_millis(1_795_541_605_946)).unwrap()).unwrap(),
-            "{\"connection\":\"default\",\"tool\":\"query\",\"op\":\"read\",\"sql\":\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f !\\\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\u{7f}\u{e9}\u{20ac}\u{1f600}\u{2028}\u{2029}\u{feff}\",\"rows\":3,\"duration_ms\":12,\"ts\":\"2026-11-24T17:33:25.946Z\"}\n"
-        );
-        assert_eq!(
-            String::from_utf8(line(&second, at_millis(1_795_541_605_947)).unwrap()).unwrap(),
-            "{\"connection\":\"default\",\"tool\":\"explain\",\"op\":\"update,delete\",\"sql\":\"x\",\"rows_affected\":7,\"duration_ms\":0,\"error\":\"boom \\\"q\\\" \\\\ \u{e9}\",\"ts\":\"2026-11-24T17:33:25.947Z\"}\n"
-        );
+    #[test]
+    fn metadata_excludes_literals_and_raw_errors_and_denials_are_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit = Auditor::open(env_of(&[
+            ("DB_AUDIT_PATH", path.to_str().unwrap()),
+            ("DB_AUDIT_DENIED", "false"),
+        ]))
+        .unwrap()
+        .unwrap();
+        let mut rec = record("select 'private'");
+        rec.event = "error";
+        rec.error = Some("invalid input private");
+        audit.log(&rec);
+        rec.event = "denied";
+        audit.log(&rec);
+        let text = fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(!text.contains("private"));
+        assert!(text.contains("\"event\":\"error\""));
     }
 
     /// Date.now() counts whole milliseconds, so anything finer is dropped,
@@ -255,8 +292,7 @@ mod tests {
             "a disabled auditor must not create the file"
         );
 
-        // JavaScript's trim keeps U+0085, so that value is not a valid bool.
-        for value in ["", "false", "0", "yes", "on", "\u{85}true"] {
+        for value in ["", "false", "0", "yes", "on"] {
             let env = env_of(&[("DB_AUDIT_DISABLED", value), ("DB_AUDIT_PATH", path_text)]);
             assert!(Auditor::open(env).unwrap().is_some(), "{value:?}");
         }
